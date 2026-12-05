@@ -27,16 +27,20 @@ var officialReleaseBase = "https://github.com/" + OfficialRepo + "/releases/late
 // anything near this limit is not a digest list.
 const CatalogueMaxBytes = 512 << 10
 
-// officialAssetHosts are the only hosts a download may be redirected to.
-//
-// GitHub answers a release-asset URL with a 302 to storage. Without following
-// it, every install fails with "download failed: 302 Found"; without limiting
-// where it can lead, a redirect turns the installer into an open fetch. So
-// exactly one hop is allowed, and only to these hosts over https.
+// officialReleaseHost is where the redirect chain starts and may legitimately
+// stay for one hop.
+const officialReleaseHost = "github.com"
+
+// officialAssetHosts are the storage hosts a release asset is finally served
+// from.
 var officialAssetHosts = map[string]bool{
 	"release-assets.githubusercontent.com": true,
 	"objects.githubusercontent.com":        true,
 }
+
+// officialReleasePathPrefix is the path a redirect may stay on github.com for.
+// Anything else on that host is a different page, not this release.
+const officialReleasePathPrefix = "/" + OfficialRepo + "/releases/"
 
 // CatalogueEntry is one official environment available for install.
 type CatalogueEntry struct {
@@ -69,16 +73,29 @@ type CatalogueError struct {
 // It is exported through Client() so the installer and the catalogue fetch share
 // exactly one policy; a second copy would drift.
 func redirectPolicy(req *http.Request, via []*http.Request) error {
-	// via holds the requests already made, so the first redirect arrives with one
-	// entry. Allow exactly one hop: a second means something unexpected is
-	// rewriting the chain, and GitHub never chains further.
-	if len(via) > 1 {
+	// GitHub answers a release download in two steps:
+	//
+	//   /releases/latest/download/X  ->  /releases/download/<tag>/X   (github.com)
+	//   /releases/download/<tag>/X   ->  release-assets.githubusercontent.com
+	//
+	// So two hops are legitimate, and the first one stays on github.com but must
+	// remain inside this repository's release path. Anything else -- a different
+	// repo, a different path, an extra hop -- is refused.
+	if len(via) > 2 {
 		return fmt.Errorf("refusing to follow redirect to %s: too many hops", req.URL.Redacted())
 	}
-	if req.URL.Scheme != "https" || !officialAssetHosts[req.URL.Hostname()] {
-		return fmt.Errorf("refusing to follow redirect to %s: not a release asset host", req.URL.Redacted())
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing to follow redirect to %s: not https", req.URL.Redacted())
 	}
-	return nil
+
+	host := req.URL.Hostname()
+	if officialAssetHosts[host] {
+		return nil
+	}
+	if host == officialReleaseHost && strings.HasPrefix(req.URL.Path, officialReleasePathPrefix) {
+		return nil
+	}
+	return fmt.Errorf("refusing to follow redirect to %s: not a release asset host", req.URL.Redacted())
 }
 
 // Client returns the HTTP client used for official downloads.
