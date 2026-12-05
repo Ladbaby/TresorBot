@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>TresorBot</title><style>
-:root{font:16px system-ui,sans-serif;color:#202a36;background:#f5f7fa}body{max-width:980px;margin:2rem auto;padding:0 1rem}header{display:flex;align-items:center;justify-content:space-between}nav{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}button,select,input,textarea{font:inherit;padding:.55rem .7rem;border:1px solid #cbd3df;border-radius:6px;background:white}button{cursor:pointer}button.active{background:#243b55;color:white}section{background:white;border:1px solid #dce2e9;border-radius:8px;padding:1rem;margin:1rem 0}label{display:block;margin:.7rem 0}label input:not([type=checkbox]),label textarea,label select{display:block;width:100%;margin-top:.3rem;box-sizing:border-box}textarea{min-height:8rem}small{color:#59697b}#status{min-height:1.5em;color:#43566b}li{margin:.35rem 0}
+:root{font:16px system-ui,sans-serif;color:#202a36;background:#f5f7fa}body{max-width:980px;margin:2rem auto;padding:0 1rem}header{display:flex;align-items:center;justify-content:space-between}nav{display:flex;gap:.5rem;flex-wrap:wrap;margin:1rem 0}button,select,input,textarea{font:inherit;padding:.55rem .7rem;border:1px solid #cbd3df;border-radius:6px;background:white}button{cursor:pointer}button.active{background:#243b55;color:white}section{background:white;border:1px solid #dce2e9;border-radius:8px;padding:1rem;margin:1rem 0}label{display:block;margin:.7rem 0}label input:not([type=checkbox]),label textarea,label select{display:block;width:100%;margin-top:.3rem;box-sizing:border-box}textarea{min-height:8rem}small{color:#59697b}#status{min-height:1.5em;color:#43566b}li{margin:.35rem 0}.row{display:flex;align-items:center;justify-content:space-between;gap:1rem;padding:.6rem 0;border-top:1px solid #e7ecf2}.row:first-of-type{border-top:none}.row-actions{display:flex;gap:.4rem;flex-shrink:0}.row small{display:block;margin-top:.15rem}
 </style></head><body><header><h1>TresorBot owner</h1><button id="session" hidden></button></header><nav id="tabs"></nav><p id="status" role="status" aria-live="polite"></p><main id="main"></main><script>
 (()=>{'use strict';const names=['Bots','Needs attention','Earth','Environments','Memory','Settings'],tabs=document.querySelector('#tabs'),main=document.querySelector('#main'),status=document.querySelector('#status'),session=document.querySelector('#session');let csrf='',authenticated=false,current='Bots';const el=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n},panel=t=>{main.replaceChildren(el('h2',t));return main},say=t=>status.textContent=t||'';
 async function req(path,o={}){const method=o.method||'GET',headers={...(o.headers||{})};if(o.body!==undefined)headers['Content-Type']='application/json';if(method!=='GET'){headers['X-CSRF-Token']=csrf;headers.Origin=location.origin}const r=await fetch('/api'+path,{...o,headers,credentials:'same-origin'});let d;try{d=await r.json()}catch{d={}}if(!r.ok)throw Error(d.error||`Request failed (${r.status})`);return d}const send=(p,m,v)=>req(p,{method:m,body:JSON.stringify(v)});function btn(parent,label,fn){const b=el('button',label);b.onclick=async()=>{try{await fn()}catch(e){say(e.message)}};parent.append(b);return b}// adapterNames lists the adapters offered by the selected Earth. When no Earth is
@@ -27,15 +27,17 @@ async function attention(){const root=panel('Needs attention'),rows=await req('/
 async function runners(){const root=panel('Earth');root.append(el('p','Register an Earth, issue its credential, and configure it to connect outbound. Revocation disconnects control; it does not prove processes have stopped.'));const name=field(root,'Earth name');btn(root,'Register Earth',async()=>{if(!name.value.trim())throw Error('Enter an Earth name.');await send('/runners','POST',{name:name.value.trim()});runners()});for(const r of await req('/runners')){const c=el('section');c.append(el('h3',r.name),el('p',r.revoked?'Revoked':(r.status||'Disconnected')));if(r.id)c.append(el('small','Earth ID: '+r.id));c.append(el('p','Default workspace: '+(r.default_workspace||'Not configured')),el('small','Edit the default on this Earth’s local setup page.'));if(!r.revoked){btn(c,'Issue or rotate credential',async()=>{if(!confirm('Issue a new credential? Any previous credential and connection will stop working.'))return;const issued=await send('/runners/'+encodeURIComponent(r.id)+'/credential','POST',{});const display=el('section');display.append(el('p','Copy this credential into Earth configuration. It is shown only now.'));const credential=field(display,'Earth token',issued.runner_token);credential.readOnly=true;const identity=field(display,'Earth ID',r.id);identity.readOnly=true;btn(display,'Dismiss credential',()=>display.remove());c.append(display)});btn(c,'Revoke',async()=>{if(confirm('Revoke this Earth? Existing processes may still be running.')){await req('/runners/'+encodeURIComponent(r.id)+'/revoke',{method:'POST'});runners()}})};root.append(c)}}
 // An environment is a surface the bot acts on in both directions: an IM thread, a
 // webhook tick. Each instance binds one installed environment to one bot, so the
-// same environment can feed several bots. Installing one is a CLI action (it is
-// this tab only configures instances of what is already installed.
+// same environment can feed several bots. Installing one is a button here: the
+// request names an environment, and Sun reads the URL and digest from the
+// official release itself, so a browser session never supplies either.
 async function environments(){
   const root=panel('Environments'),data=await req('/environments'),catalogue=data.catalogue||[];
   root.append(el('p','An environment is a surface the bot interacts with: a chat, a pull request, a schedule. Each instance binds one installed environment to one bot, and an adapter can both raise events and receive the results the bot produces.'));
   if(!data.enabled)root.append(el('p','Environments are turned off. Add an environments section to the Sun configuration and restart to enable them.'),el('small','Section: environments: { enabled: true }'));
-  if(!catalogue.length)root.append(el('p','No environments are installed.'),el('small','Install one with: tresorbot-sun environment install <https-url> --sha256 <digest>'));
+  await renderOfficial(data,catalogue);
   for(const [name,message] of Object.entries(data.problems||{}))root.append(el('p','Input host: '+message));
   const create=el('section');create.append(el('h3','Add an instance'));
+  create.dataset.anchor='add-instance';
   const bots=await req('/bots');
   const nameIn=field(create,'Instance name'),pick=el('select');
   for(const info of catalogue)pick.append(new Option(info.name+(info.version?' '+info.version:''),info.name));
@@ -60,7 +62,7 @@ async function environments(){
       const i=field(settingsBox,(d.title||d.key)+(d.required?' (required)':''),'',tag);
       if(d.type==='bool')i.type='checkbox';
       if(d.type==='enum'){for(const v of (d.values||[]))i.append(new Option(v,v));if(d.default)i.value=d.default}
-      if(d.sensitive){i.type='password';i.placeholder='env:VARIABLE_NAME';i.autocomplete='off'}
+      if(d.sensitive){i.type='password';i.placeholder='Paste it here';i.autocomplete='off'}
       if(d.description)i.title=d.description;
       if(d.type==='string_list')i.placeholder='One value per line';
       if(d.type==='path')i.placeholder='Absolute path on Sun\u2019s host';
@@ -87,7 +89,7 @@ async function environments(){
     if(!nameIn.value.trim())throw Error('Enter an instance name.');
     if(!pick.value)throw Error('Install an input first.');
     if(!botSel.value)throw Error('Create a bot first.');
-    await send('/environments','POST',{name:nameIn.value.trim(),input:pick.value,bot_id:botSel.value,enabled:true,settings:collect()});
+    await send('/environments','POST',{name:nameIn.value.trim(),environment:pick.value,bot_id:botSel.value,enabled:true,settings:collect()});
     say('Instance added');environments();
   });
   const instances=data.instances||[];
@@ -111,7 +113,7 @@ async function environments(){
       // The value is applied after the options exist: assigning a select's value
       // before it has options leaves nothing selected.
       if(d.type==='enum'){for(const v of (d.values||[]))i.append(new Option(v,v));i.value=current??''}
-      if(d.sensitive){i.type='password';i.autocomplete='off';i.placeholder='env:VARIABLE_NAME (leave blank to keep)'}
+      if(d.sensitive){i.type='password';i.autocomplete='off';i.placeholder='Leave blank to keep'}
       if(d.description)i.title=d.description;
       edit[d.key]={input:i,descriptor:d};
     }
@@ -188,6 +190,57 @@ async function environments(){
     c.append(actions);
     root.append(c);
   }
+  // Local helper: the install list. Sun fetches the official catalogue itself, so
+  // this renders whatever it reports rather than asking the browser for a URL.
+  function renderOfficial(data,catalogue){
+    const box=el('section');box.append(el('h3','Available to install'));
+    box.append(el('p','These are the official environments.'));
+
+    if(data.official_error){
+      box.append(el('p','Could not read the official list: '+data.official_error));
+      btn(box,'Try again',async()=>{await environments()});
+      root.append(box);return;
+    }
+    if(!data.enabled){
+      root.append(box);return;
+    }
+
+    const list=data.official||[];
+    if(!list.length){
+      box.append(el('p','No official environments are listed yet.'));
+      root.append(box);return;
+    }
+
+    for(const item of list){
+      const row=el('div');row.className='row';
+      const label=el('div');
+      label.append(el('strong',item.name+(item.installed?' — installed '+item.installed_version:' — version '+item.version)));
+      label.append(el('small',item.installed?'Installed and ready to configure.':'Not installed.'));
+      row.append(label);
+      const actions=el('div');actions.className='row-actions';
+      if(item.installed){
+        btn(actions,'Configure below',async()=>{
+          const anchor=root.querySelector('[data-anchor="add-instance"]');
+          if(anchor)anchor.scrollIntoView({behavior:'smooth',block:'center'});
+        });
+        btn(actions,'Reinstall',async()=>{
+          await installOne(item.name);
+        });
+      }else{
+        btn(actions,'Install',async()=>{await installOne(item.name)});
+      }
+      row.append(actions);box.append(row);
+    }
+    root.append(box);
+  }
+
+  async function installOne(name){
+    say('Installing '+name+'…');
+    const done=await send('/environments/install','POST',{name:name});
+    say('Installed '+done.name+' '+done.version);
+    await environments();
+  }
+
 }
 async function memory(){const root=panel('Memory');root.append(el('p','Choose shared memory or a bot’s private memory.'));const scope=el('select');scope.append(new Option('Shared','shared'));for(const b of await req('/bots'))scope.append(new Option('Bot: '+b.name,b.id));root.append(el('label','Memory scope'),scope);const files=el('ul'),path=field(root,'Document path'),content=field(root,'Document content','','textarea');let revision='';function reset(){revision='';path.value='';content.value='';files.replaceChildren()}async function list(){files.replaceChildren();for(const x of await req('/memory?scope='+encodeURIComponent(scope.value))){const li=el('li');btn(li,x.path,async()=>{path.value=x.path;await load()});files.append(li)}}async function load(){if(!path.value.trim())throw Error('Enter a document path.');const d=await req('/memory?scope='+encodeURIComponent(scope.value)+'&path='+encodeURIComponent(path.value));content.value=d.content??'';revision=d.revision??'';say('Document loaded')}scope.onchange=()=>{reset();list().catch(e=>say(e.message))};path.onchange=()=>{revision='';content.value=''};root.append(el('h3','Files'),files);btn(root,'Load document',load);btn(root,'Save document',async()=>{if(!path.value.trim())throw Error('Enter a document path.');try{const d=await send('/memory?scope='+encodeURIComponent(scope.value),'PUT',{path:path.value,expected_revision:revision,content:content.value,operation_id:crypto.randomUUID()});revision=d.revision??revision;say('Document saved');await list()}catch(e){say(e.message+' — editor text retained')}});await list()}
 async function settings(){const root=panel('Settings'),[h,s]=await Promise.all([req('/health'),req('/settings')]);root.append(el('p','Service health: '+(h.status||'Available')),el('p','Owner session: '+(authenticated?'Signed in':'Local access')),el('p','Records: '+(s.retention||'Retained')),el('p','Listening address: '+(s.bind_addr||'Not reported')));const box=el('section');box.append(el('h3','Streaming content'),el('p','These options shape streaming responses only; the client’s stream request always governs the transport.'));const checks=[['stream_heartbeat','Send waiting heartbeats while the bot works'],['stream_show_intermediate','Show intermediate turn texts (default: final answer only)']],boxes={};for(const [k,label] of checks){const l=el('label',label),i=el('input');i.type='checkbox';i.checked=!!s[k];l.append(i);box.append(l);boxes[k]=i}const activity=el('label','Progress wording (shown while the bot works; {label} is the current step)'),activityIn=el('input');activityIn.type='text';activityIn.value=s.stream_activity||'Waiting for {label}\u2026';activityIn.maxLength=200;activity.append(activityIn);box.append(activity);btn(box,'Save streaming options',async()=>{const d=await send('/settings','PUT',{stream_heartbeat:boxes.stream_heartbeat.checked,stream_show_intermediate:boxes.stream_show_intermediate.checked,stream_activity:activityIn.value});for(const k in boxes)boxes[k].checked=!!d[k];if(d.stream_activity)activityIn.value=d.stream_activity;say('Saved')});root.append(box)}async function start(){const s=await req('/auth/status');csrf=s.csrf_token||'';authenticated=!!s.authenticated;session.hidden=!authenticated;session.textContent='Log out';session.onclick=async()=>{try{await send('/auth/logout','POST',{});authenticated=false;await start()}catch(e){say(e.message)}};if(!authenticated&&s.password_required){tabs.replaceChildren();main.replaceChildren();const f=el('section');f.append(el('h2','Owner sign in'));const p=field(f,'Password');p.type='password';btn(f,'Log in',async()=>{await send('/auth/login','POST',{password:p.value});await start()});main.append(f);return}render()}start().catch(e=>say(e.message));})();</script></body></html>

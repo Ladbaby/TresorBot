@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"tresorbot/internal/adapters"
 	"tresorbot/internal/environments"
 	"tresorbot/internal/settingspec"
 	"tresorbot/internal/store"
@@ -36,6 +37,16 @@ func (a *API) environmentsRoute(w http.ResponseWriter, r *http.Request, parts []
 			a.createEnvironment(w, r)
 			return
 		}
+	}
+	// "install" is a verb, not an instance name, so it is matched before the
+	// per-name routes. It reads as a child of the collection, like the token route.
+	if len(parts) == 2 && parts[1] == "install" {
+		if r.Method != "POST" {
+			writeErr(w, 405, "method not allowed")
+			return
+		}
+		a.installEnvironment(w, r)
+		return
 	}
 	if len(parts) == 2 {
 		switch r.Method {
@@ -124,6 +135,7 @@ func (a *API) listInputs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	catalogue, problems := a.inputCatalogue(r.Context())
+	official, officialErr := a.officialCatalogue(r.Context(), catalogue)
 	views := make([]map[string]any, 0, len(instances))
 	for _, inst := range instances {
 		views = append(views, a.inputInstanceView(inst, catalogue))
@@ -133,6 +145,8 @@ func (a *API) listInputs(w http.ResponseWriter, r *http.Request) {
 		"dir":              a.o.EnvironmentsDir,
 		"instances":        views,
 		"catalogue":        catalogue,
+		"official":         official,
+		"official_error":   officialErr,
 		"problems":         problems,
 		"ingress_prefix":   environments.IngressPrefix,
 		"max_pending_cap":  environments.DefaultMaxPendingPerBot,
@@ -228,6 +242,113 @@ func (a *API) createEnvironment(w http.ResponseWriter, r *http.Request) {
 	a.reconcileInputs(r.Context())
 	catalogue, _ := a.inputCatalogue(r.Context())
 	respond(w, a.inputInstanceView(inst, catalogue), nil)
+}
+
+// installTimeout bounds a dashboard install. Fetching a bundle is fast; npm may
+// not be, which is why an adapter that declares dependencies can exceed this and
+// report a timeout rather than hanging the request forever.
+const installTimeout = 2 * time.Minute
+
+// installEnvironment installs an official environment by name.
+//
+// The request carries only a name. The URL and the digest come from the
+// catalogue Sun fetched itself, never from the client, so the set of code a
+// browser session can cause to be installed is fixed by the official release.
+// That is what makes this safe to expose as an owner-authenticated POST when the
+// CLI's install command is deliberately not a web form.
+func (a *API) installEnvironment(w http.ResponseWriter, r *http.Request) {
+	if a.o.Environments == nil {
+		writeErr(w, 409, "environments are disabled")
+		return
+	}
+
+	var q struct {
+		Name string `json:"name"`
+	}
+	if !decode(w, r, &q) {
+		return
+	}
+	name := strings.TrimSpace(q.Name)
+	if name == "" {
+		writeErr(w, 400, "name is required")
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), installTimeout)
+	defer cancel()
+
+	entries, err := environments.FetchCatalogue(ctx, environments.Client())
+	if err != nil {
+		// Not a 5xx: nothing is broken in Sun, the list is simply unreachable.
+		writeErr(w, 502, err.Error())
+		return
+	}
+
+	var entry *environments.CatalogueEntry
+	for i := range entries {
+		if entries[i].Name == name {
+			entry = &entries[i]
+			break
+		}
+	}
+	if entry == nil {
+		writeErr(w, 400, "no official environment is named "+name)
+		return
+	}
+
+	dir := a.o.EnvironmentsDir
+	if dir == "" {
+		// Options.EnvironmentsDir is empty when the home directory cannot be
+		// resolved; fall back to the same default the CLI uses.
+		resolved, err := environments.Dir()
+		if err != nil {
+			writeErr(w, 500, "cannot find where environments are installed: "+err.Error())
+			return
+		}
+		dir = resolved
+	}
+
+	installed, err := adapters.Install(ctx, adapters.InstallInput{
+		URL:    entry.URL,
+		SHA256: entry.Digest,
+		Dir:    dir,
+		// The manifest name is what distinguishes an environment bundle from an
+		// agent one; without it the installer insists on agent.json.
+		ManifestName: environments.ManifestName,
+		// The default client refuses the redirect GitHub answers with, so pass the
+		// one-hop policy instead of weakening adapters.Install for every caller.
+		Client: environments.Client(),
+	})
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+
+	// Make the new adapter usable without restarting Sun. The host caches its
+	// catalogue, so an install that skipped this would appear to do nothing.
+	environments.ResetCatalogueCache()
+	a.reconcileInputs(r.Context())
+
+	respond(w, installed, nil)
+}
+
+// officialCatalogue returns the installable list annotated with what is already
+// on disk. A fetch failure is reported alongside an empty list, because "nothing
+// available" and "GitHub is unreachable" need different fixes.
+func (a *API) officialCatalogue(ctx context.Context, catalogue []environments.EnvironmentInfo) ([]environments.CatalogueEntry, string) {
+	ctx, cancel := context.WithTimeout(ctx, inputsListTimeout)
+	defer cancel()
+
+	entries, err := environments.FetchCatalogue(ctx, environments.Client())
+	if err != nil {
+		return []environments.CatalogueEntry{}, err.Error()
+	}
+
+	installed := make([]environments.InstalledVersion, 0, len(catalogue))
+	for _, info := range catalogue {
+		installed = append(installed, environments.InstalledVersion{Name: info.Name, Version: info.Version})
+	}
+	return environments.MarkInstalled(entries, installed), ""
 }
 
 // updateInput applies a revisioned patch.
