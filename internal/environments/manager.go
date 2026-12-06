@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -118,11 +119,15 @@ func Open(o Options) (*Manager, error) {
 	}
 	stateDir := o.StateDir
 	if stateDir == "" {
-		stateDir = dir
+		// Beside the catalogue, as a *sibling*, not inside it. The host's modules
+		// are not an input, and anything inside the catalogue is enumerated as one:
+		// a directory with no environment.json would otherwise show up in the
+		// dashboard as a broken input called "input-host".
+		stateDir = filepath.Dir(dir)
 	}
-	// The host is materialized beside the catalogue rather than inside it, so a
-	// catalogue reinstall cannot delete a running host's own modules.
-	hostDir := stateDir + "/input-host"
+	// Under its own directory so a catalogue reinstall cannot delete a running
+	// host's modules, and so its own dotfile bookkeeping stays together.
+	hostDir := filepath.Join(stateDir, "input-host")
 	entry, err := hostjs.Materialize(hostDir)
 	if err != nil {
 		return nil, fmt.Errorf("materialize input host: %w", err)
@@ -478,16 +483,16 @@ func ResolveEnvironmentDir(configured string) (string, error) {
 
 // OptionsFromConfig builds the subsystem's options from Sun's configuration.
 //
-// It returns Options with Enabled false when the section is absent, which Open
-// turns into a nil Manager. Keeping the translation here rather than in sun.go
-// means the config shape and the runtime shape can differ without leaking into
-// Sun's composition root.
+// Inputs are on unless the operator turned them off, so an absent section still
+// produces a working subsystem with default paths rather than a nil Manager.
+// Keeping the translation here rather than in sun.go means the config shape and
+// the runtime shape can differ without leaking into Sun's composition root.
 func OptionsFromConfig(c config.Config, s *store.Store, wake func()) Options {
 	o := Options{Store: s, Wake: wake, Logf: log.Printf}
 	if c.Environments == nil {
-		return o
+		c.Environments = &config.EnvironmentsConfig{}
 	}
-	o.Enabled = c.Environments.Enabled
+	o.Enabled = c.Environments.InputsEnabled()
 	o.EnvironmentsDir = c.Environments.Dir
 	o.StateDir = c.Environments.StateDir
 	o.NodePath = c.Environments.NodePath

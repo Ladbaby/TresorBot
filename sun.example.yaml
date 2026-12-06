@@ -11,8 +11,8 @@ gateway_url: "http://127.0.0.1:11510"
 
 # environments:
 #   enabled: true
-#   # Where installed environments live. Defaults to ~/.tresorbot/environments.
-#   dir: "/var/lib/tresorbot/environments"
+#   # Where installed environments live. Defaults to ~/.tresorbot/inputs.
+#   dir: "/var/lib/tresorbot/inputs"
 #   # Runs the environment host. Defaults to `node` on PATH.
 #   node_path: "/usr/bin/node"
 #   # Give webhook ingress its own listener, so the port an upstream posts to can

@@ -102,6 +102,11 @@ export async function loadEnvironment(dir, { bust = 0 } = {}) {
   };
 }
 
+/** Reports whether a directory looks like an input at all. */
+function hasManifest(dir) {
+  return existsSync(join(dir, MANIFEST));
+}
+
 /** Scans a directory for input adapters, reporting failures per directory. */
 export async function discover(dir) {
   let entries;
@@ -115,6 +120,10 @@ export async function discover(dir) {
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const environmentDir = join(dir, entry.name);
+    // A directory with no manifest is not a broken input, it is not an input at
+    // all. Reporting it as one puts phantom rows in the dashboard and blames the
+    // owner for something they did not install.
+    if (!hasManifest(environmentDir)) continue;
     try {
       environments.push(await loadEnvironment(environmentDir));
     } catch (cause) {

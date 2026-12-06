@@ -88,9 +88,10 @@ type Config struct {
 	// were present. They are now ignored: adapter settings live beside the
 	// adapter. Earth logs one diagnostic pointing at `agent install`.
 	LegacyAgents bool `yaml:"-"`
-	// Inputs configures Sun's input-side extensions. Absent means disabled, so an
-	// existing deployment keeps behaving exactly as it did: no host process, no
-	// ingress listener, no extra database tables.
+	// Inputs configures Sun's input-side extensions. They are on by default, with
+	// or without this section: a product whose headline feature needs a config
+	// edit to appear is a product that looks broken on first run. Set
+	// `environments: { enabled: false }` to turn them off.
 	Environments *EnvironmentsConfig `yaml:"environments,omitempty"`
 }
 
@@ -101,7 +102,10 @@ type Config struct {
 // so two browser tabs cannot overwrite each other; a nested YAML map cannot
 // express that. This section configures the runtime only.
 type EnvironmentsConfig struct {
-	Enabled bool `yaml:"enabled"`
+	// Enabled defaults to true when absent, which is why it is a pointer: an
+	// omitted key and `enabled: false` mean different things, and a plain bool
+	// cannot tell them apart.
+	Enabled *bool `yaml:"enabled,omitempty"`
 	// Dir is the input catalogue. Empty resolves to ~/.tresorbot/inputs.
 	Dir string `yaml:"dir,omitempty"`
 	// StateDir holds the materialized host. Empty resolves beside the catalogue.
@@ -115,6 +119,17 @@ type EnvironmentsConfig struct {
 	// MaxPendingPerBot bounds queued input work per bot. An upstream firehose must
 	// not be able to queue unbounded work behind a slow runner.
 	MaxPendingPerBot int `yaml:"max_pending_per_bot,omitempty"`
+}
+
+// InputsEnabled reports whether Sun's input-side extensions should run.
+//
+// Absent section or absent `enabled` both mean on. The only way to get false is
+// to ask for it.
+func (e *EnvironmentsConfig) InputsEnabled() bool {
+	if e == nil || e.Enabled == nil {
+		return true
+	}
+	return *e.Enabled
 }
 
 // AgentsDir is where installed adapters live. It is not configurable: adapters
@@ -306,12 +321,13 @@ func Load(path, role string) (Config, error) {
 
 // validateEnvironments normalizes and checks Sun's input-side configuration.
 //
-// An absent section leaves inputs off. A present-but-disabled section is allowed
-// and normalized anyway, so an operator can prepare the paths before turning the
-// feature on and see one clear error rather than two.
+// An absent section still yields defaults, because inputs are on by default:
+// Sun has to resolve its catalogue directory and node path either way. A
+// present-but-disabled section is normalized too, so an operator can prepare the
+// paths before turning the feature on and see one clear error rather than two.
 func (c *Config) validateEnvironments(baseDir string, loopback bool) error {
 	if c.Environments == nil {
-		return nil
+		c.Environments = &EnvironmentsConfig{}
 	}
 	in := c.Environments
 	if in.MaxPendingPerBot < 0 {

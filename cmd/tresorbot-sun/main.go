@@ -82,7 +82,7 @@ func run(args []string) error {
 	// upstream posts to can be exposed without also exposing the owner dashboard
 	// and the integration bridge that share bind_addr.
 	var ingressSrv *http.Server
-	if c.Environments != nil && c.Environments.Enabled && c.Environments.IngressAddr != "" {
+	if c.Environments != nil && c.Environments.InputsEnabled() && c.Environments.IngressAddr != "" {
 		ingressListener, err := net.Listen("tcp", c.Environments.IngressAddr)
 		if err != nil {
 			return fmt.Errorf("listen ingress: %w", err)

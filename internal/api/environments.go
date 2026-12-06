@@ -169,29 +169,12 @@ func (a *API) inputInstanceView(inst store.EnvironmentInstance, catalogue []envi
 			settings = map[string]any{}
 		}
 	}
-	redacted := make(map[string]any, len(settings))
-	for key, value := range settings {
-		redacted[key] = value
-	}
-	for _, d := range declared {
-		if !d.Sensitive {
-			continue
-		}
-		if _, present := redacted[d.Key]; present {
-			// An environment reference is not itself a secret, so it can be shown;
-			// a literal value never is.
-			if str, ok := redacted[d.Key].(string); ok && settingspec.IsEnvRef(str) {
-				continue
-			}
-			redacted[d.Key] = ""
-		}
-	}
 	return map[string]any{
 		"name":            inst.Name,
 		"input":           inst.Environment,
 		"bot_id":          inst.BotID,
 		"enabled":         inst.Enabled,
-		"settings":        redacted,
+		"settings":        settings,
 		"revision":        inst.Revision,
 		"created_at":      inst.CreatedAt,
 		"updated_at":      inst.UpdatedAt,

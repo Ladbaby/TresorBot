@@ -220,7 +220,11 @@ func loadEnvironment(dir string) (LoadedEnvironment, error) {
 func Dir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "", fmt.Errorf("resolve inputs directory: %w", err)
+		// Inputs are on by default, so this is a plausible first-run failure: a
+		// service manager that sets no HOME (systemd does not, unless the unit says
+		// so). Name the fix rather than passing through "$HOME is not defined",
+		// which says nothing about what to do.
+		return "", fmt.Errorf("cannot find the inputs directory because no home directory is set. Set environments.dir")
 	}
 	return filepath.Join(home, ".tresorbot", "inputs"), nil
 }
