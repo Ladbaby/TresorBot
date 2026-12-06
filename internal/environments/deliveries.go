@@ -63,6 +63,9 @@ type Pump struct {
 	// Routes resolves the reply route for a task. Sun records it with the event,
 	// so it is durable across restarts.
 	Routes func(ctx context.Context, taskID string) (json.RawMessage, error)
+	// Signal clears the status an adapter showed while the task ran. Best-effort:
+	// it is called from the settle path and must never affect the delivery.
+	Signal func(instance string, p SignalParams)
 	Logf   func(format string, args ...any)
 
 	wake chan struct{}
@@ -148,6 +151,14 @@ func (p *Pump) enqueue(ctx context.Context) {
 		}
 		if len(route) == 0 {
 			route = json.RawMessage(`{}`)
+		}
+		// Clear the working status before the answer is sent, so the typing
+		// indicator does not outlive the message it was standing in for.
+		if p.Signal != nil {
+			var parsed Route
+			if json.Unmarshal(route, &parsed) == nil && parsed.Conversation != "" {
+				go p.Signal(t.Instance, SignalParams{Instance: t.Instance, Route: parsed, State: SignalDone, TaskID: t.TaskID})
+			}
 		}
 		body, err := json.Marshal(outcome)
 		if err != nil {

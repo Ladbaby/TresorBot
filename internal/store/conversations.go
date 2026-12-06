@@ -15,6 +15,112 @@ import (
 
 const maxConversationSessionID = 256
 
+// ConversationRef names the conversation a (bot, scope, session) resolves to.
+//
+// Empty means the session has no conversation yet, which is not an error: it is
+// the first turn.
+type ConversationRef struct {
+	ConversationID string
+	TaskID         string
+	State          string
+}
+
+// ConversationBySession finds the conversation a session continues.
+//
+// The caller needs the previous task's state as well as its id: a conversation
+// whose last turn has not settled cannot be extended, because
+// AdmitConversationTask requires the complete transcript plus one new turn.
+func (s *Store) ConversationBySession(botID, scope, sessionID string) (ConversationRef, error) {
+	var ref ConversationRef
+	var taskID sql.NullString
+	err := s.db.QueryRow(`SELECT id, COALESCE(task_id,'') FROM conversations WHERE bot_id=? AND scope=? AND session_id=?`, botID, scope, sessionID).Scan(&ref.ConversationID, &taskID)
+	if err == sql.ErrNoRows {
+		return ConversationRef{}, nil
+	}
+	if err != nil {
+		return ConversationRef{}, err
+	}
+	ref.TaskID = taskID.String
+	if ref.TaskID == "" {
+		return ref, nil
+	}
+	task, err := s.GetTask(ref.TaskID)
+	if err != nil {
+		return ConversationRef{}, err
+	}
+	ref.State = task.State
+	return ref, nil
+}
+
+// ResetConversation ends a session's conversation so the next turn starts a new
+// one. The rows are kept: the old transcript is still evidence of what happened,
+// and deleting it would make a /new indistinguishable from data loss.
+func (s *Store) ResetConversation(botID, scope, sessionID string) error {
+	_, err := s.db.Exec(`UPDATE conversations SET session_id = session_id || ':closed:' || id WHERE bot_id=? AND scope=? AND session_id=?`, botID, scope, sessionID)
+	return err
+}
+
+// CancelActiveTurn cancels the task a conversation is currently waiting on.
+//
+// Returns the cancelled task id, or "" when nothing was running. "Nothing to
+// stop" is not an error: a user pressing /stop twice, or after the answer has
+// already arrived, should be told so rather than shown a failure.
+func (s *Store) CancelActiveTurn(conversationID string) (string, error) {
+	var taskID string
+	err := s.db.QueryRow(`SELECT COALESCE(task_id,'') FROM conversations WHERE id=?`, conversationID).Scan(&taskID)
+	if err == sql.ErrNoRows || (err == nil && taskID == "") {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	task, err := s.GetTask(taskID)
+	if err != nil {
+		return "", err
+	}
+	switch task.State {
+	case "completed", "failed", "cancelled":
+		// Already settled; nothing to stop.
+		return "", nil
+	}
+	if err := s.CancelTask(taskID); err != nil {
+		return "", err
+	}
+	return taskID, nil
+}
+
+// ConversationMessages replays a conversation's settled transcript.
+//
+// The transcript is not stored as its own list: each task carries the full input
+// it was admitted with, and the settled result is the assistant's reply. Reading
+// the newest task's input therefore yields every earlier turn, and appending that
+// task's result completes it. This keeps one source of truth instead of a second
+// copy that could drift from the tasks themselves.
+func (s *Store) ConversationMessages(conversationID string) ([]chatinput.Message, error) {
+	var input, result []byte
+	err := s.db.QueryRow(`SELECT t.input, COALESCE(t.result,'') FROM conversations c JOIN tasks t ON t.id=c.task_id WHERE c.id=?`, conversationID).Scan(&input, &result)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Chat chatinput.Input `json:"chat"`
+	}
+	if json.Unmarshal(input, &payload) != nil {
+		return nil, ErrInvalid
+	}
+	messages := append([]chatinput.Message(nil), payload.Chat.Messages...)
+	var settled struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(result, &settled) == nil && settled.Text != "" {
+		messages = append(messages, chatinput.Message{Role: "assistant", Content: settled.Text})
+	}
+	return messages, nil
+}
+
 // AdmitConversationTask preserves a structured, bot-and-binding-scoped transcript.
 // Continuations must supply the full completed transcript plus one new user turn.
 func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input []byte) (Task, bool, error) {
@@ -80,7 +186,9 @@ func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input
 			return Task{}, false, err
 		}
 		if previous.State != "completed" || previous.CancelRequested {
-			return Task{}, false, ErrConflict
+			// Not terminal: the turn ahead of this one is still running (or was
+			// cancelled and will settle), and the caller should retry.
+			return Task{}, false, ErrConversationBusy
 		}
 		// A changed bot/workspace must not silently reuse another execution context.
 		if string(previous.Snapshot) != string(snapshot(bot)) {

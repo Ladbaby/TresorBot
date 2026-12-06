@@ -139,7 +139,16 @@ class RunningInstance {
   }
 
   async start() {
+    // Starting an already-running instance is a no-op, not a second start.
+    //
+    // Sun reconfigures and starts every instance on each reconcile pass, and an
+    // adapter's start() opens real connections: the Telegram adapter begins
+    // long-polling. Creating a second adapter here left two pollers on one token,
+    // and Telegram answers that with "Conflict: terminated by other getUpdates
+    // request" forever.
+    if (this.adapter && !this.stopped) return;
     this.adapter = await this.environment.createInstance(this.context());
+    this.stopped = false;
     await this.adapter.start(this.settings);
   }
 
@@ -275,6 +284,10 @@ class InputHost {
       }
       case "environment/webhook": {
         await this.webhook(params, id);
+        return;
+      }
+      case "environment/signal": {
+        await this.signal(params, id);
         return;
       }
       case "environment/deliver": {
@@ -476,6 +489,22 @@ class InputHost {
   }
 
   /** Sun asks the host to deliver one result to the adapter that owns it. */
+  // A status is a courtesy, so every failure is swallowed: an adapter that has no
+  // signal support, or a channel that cannot render one, must not surface as an
+  // error the operator thinks they have to fix.
+  async signal(params, id) {
+    const instance = this.instances.get(params?.instance);
+    const adapter = instance?.adapter;
+    try {
+      if (typeof adapter?.signal === "function") {
+        await adapter.signal({ route: params.route, state: params.state, task_id: params.task_id });
+      }
+    } catch (cause) {
+      this.log(`could not show status ${JSON.stringify(params?.state)}: ${describeError(cause)}`, "debug");
+    }
+    this.writer.result(id, { shown: true });
+  }
+
   async deliver(params, id) {
     const instance = this.instances.get(params?.instance);
     if (!instance) {

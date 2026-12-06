@@ -28,6 +28,11 @@ const (
 	MethodStop    = "environment/stop"
 	MethodWebhook = "environment/webhook"
 	MethodDeliver = "environment/deliver"
+	// MethodSignal asks an adapter to show a status to the person waiting: a
+	// receipt reaction on intake, a typing indicator while the work runs. It is
+	// separate from deliver because it carries no result and may be dropped
+	// without consequence, whereas a delivery is an answer somebody is waiting for.
+	MethodSignal = "environment/signal"
 	// MethodToolsList asks an adapter which tools it exposes. It is separate from
 	// definitions because the tool catalogue is fetched when the model searches,
 	// not when the session starts: the MCP bridge caches /definitions for the whole
@@ -93,6 +98,29 @@ type Ack struct {
 	Retryable bool `json:"retryable,omitempty"`
 	// Reason is a stable machine-readable code, never prose for a human to parse.
 	Reason string `json:"reason,omitempty"`
+	// Reply carries an answer to a command, for the adapter to render directly.
+	//
+	// A command is not work: /stop and /new are answered by Sun, not by a model,
+	// so there is no task and no delivery to carry an answer. Returning it on the
+	// acknowledgement keeps that path in one round trip.
+	Reply *CommandReply `json:"reply,omitempty"`
+}
+
+// CommandReply is Sun's answer to an adapter command.
+//
+// Choices are offered as (id, label) pairs rather than free text so the adapter
+// can render them as buttons without parsing anything.
+type CommandReply struct {
+	Text    string          `json:"text"`
+	Choices []CommandChoice `json:"choices,omitempty"`
+	// Active names the currently selected choice, for an adapter that marks it.
+	Active string `json:"active,omitempty"`
+}
+
+// CommandChoice is one selectable option in a command reply.
+type CommandChoice struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
 }
 
 // Error implements error so intake can return an Ack and an error that agree.
@@ -276,9 +304,28 @@ type DeliveryParams struct {
 	DeliveryKey string  `json:"delivery_key"`
 	Route       Route   `json:"route"`
 	Outcome     Outcome `json:"outcome"`
-	Attempt     int     `json:"attempt"`
+	Attempt     int     `json:"attempt,omitempty"`
 	TaskID      string  `json:"task_id"`
 }
+
+// SignalParams asks an adapter to show the status of one piece of work.
+//
+// Signals are best-effort by design: a channel that cannot show typing, or a
+// person who closed the app, must not cause the work to fail or be retried. The
+// adapter answers whatever it can and Sun ignores the answer.
+type SignalParams struct {
+	Instance string `json:"instance"`
+	Route    Route  `json:"route"`
+	// State is "working" while a task runs and "done" once it settles.
+	State  string `json:"state"`
+	TaskID string `json:"task_id,omitempty"`
+}
+
+// Signal states an adapter can render.
+const (
+	SignalWorking = "working"
+	SignalDone    = "done"
+)
 
 // Outcome is what became of the work. Only Completed carries model output; a
 // failed or uncertain task reports a stable code so an adapter cannot leak an

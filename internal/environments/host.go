@@ -506,6 +506,22 @@ func (h *Host) CallTool(ctx context.Context, p ToolsCallParams) (json.RawMessage
 	return out.Result, nil
 }
 
+// Signal asks an adapter to show the status of one piece of work.
+//
+// Failures are the caller's to log and ignore: a status is a courtesy, and losing
+// one must never fail or retry the work it describes.
+func (h *Host) Signal(ctx context.Context, p SignalParams) error {
+	if err := h.ensure(ctx); err != nil {
+		return err
+	}
+	conn := h.conn()
+	if conn == nil {
+		return ErrClosed
+	}
+	_, err := conn.call(ctx, MethodSignal, p)
+	return err
+}
+
 // Deliver asks an adapter to send one result upstream.
 func (h *Host) Deliver(ctx context.Context, p DeliveryParams) (DeliveryResult, error) {
 	if err := h.ensure(ctx); err != nil {

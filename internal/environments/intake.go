@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 
+	"tresorbot/internal/chatinput"
 	"tresorbot/internal/store"
 )
 
@@ -31,7 +32,18 @@ type Store interface {
 	ListContacts(botID string) ([]store.Contact, error)
 	QueuedTaskCount(botID string) (int, error)
 	AdmitTask(botID, scope, key string, input []byte) (store.Task, bool, error)
+	// Conversation admission keeps a channel chat continuous instead of starting
+	// a new conversation for every message.
+	AdmitConversationTask(botID, scope, key, sessionID string, input []byte) (store.Task, bool, error)
+	ConversationBySession(botID, scope, sessionID string) (store.ConversationRef, error)
+	ConversationMessages(conversationID string) ([]chatinput.Message, error)
+	// Commands act on a conversation rather than adding work to it.
+	CancelActiveTurn(conversationID string) (string, error)
+	ResetConversation(botID, scope, sessionID string) error
 }
+
+// ErrInvalidCommand reports a command Sun does not implement.
+var ErrInvalidCommand = errors.New("unknown command")
 
 // Intake is the single admission path for every input source.
 //
@@ -50,6 +62,9 @@ type Intake struct {
 	// Inspect reports one configured instance and its resolved bot. It is a hook
 	// rather than a store method because the host layer owns instance caching.
 	Inspect func(instance string) (Instance, error)
+	// Signal shows status to the person waiting. It is best-effort: a channel that
+	// cannot render it, or a failure to send, must not affect admission.
+	Signal func(instance string, p SignalParams)
 }
 
 // Instance is what intake needs to know about a configured input source.
@@ -58,6 +73,14 @@ type Instance struct {
 	Environment string
 	BotID       string
 	Enabled     bool
+}
+
+func (i *Intake) signal(instance string, p SignalParams) {
+	if i.Signal == nil {
+		return
+	}
+	// Never block admission on a courtesy.
+	go i.Signal(instance, p)
 }
 
 func (i *Intake) logf(format string, args ...any) {
@@ -97,6 +120,12 @@ func (i *Intake) Admit(ctx context.Context, e Event) (Ack, error) {
 	}
 	if i.Store == nil || i.Inspect == nil {
 		return Retry("intake_unavailable"), errors.New("intake is not configured")
+	}
+	// A command is answered here rather than admitted as work: /stop and /new do
+	// something to the conversation, and running a model to say so would cost a
+	// turn and depend on the model choosing to comply.
+	if e.Kind == KindCommand {
+		return i.command(ctx, e)
 	}
 	// Step 2: the ledger is authoritative for "already handled". A duplicate of a
 	// previously rejected event is acknowledged too, so an upstream that retries a
@@ -143,8 +172,28 @@ func (i *Intake) Admit(ctx context.Context, e Event) (Ack, error) {
 	if err != nil {
 		return i.reject(e, "render_failed", err)
 	}
-	task, created, err := i.Store.AdmitTask(bot.ID, "input:"+e.Instance, e.EventID, rendered)
+	// Step 6: admit.
+	//
+	// An event that names a conversation is admitted as a conversation turn, keyed
+	// on that conversation, so its history accumulates. Admitting it as a plain
+	// task fed a bare text payload with no chat array and no session id, and
+	// AdmitTask mints a fresh session for each one -- which is why every Telegram
+	// message started a brand-new conversation with no memory of the last.
+	var task store.Task
+	var created bool
+	scope := "input:" + e.Instance
+	if e.ReplyTo != nil && e.ReplyTo.Conversation != "" {
+		task, created, err = i.admitTurn(scope, bot, e, rendered)
+	} else {
+		task, created, err = i.Store.AdmitTask(bot.ID, scope, e.EventID, rendered)
+	}
 	if err != nil {
+		// A conversation whose previous turn has not settled is retryable: the
+		// upstream keeps the message and redelivers it once the turn finishes, so a
+		// quick follow-up queues behind the first instead of being dropped.
+		if errors.Is(err, store.ErrConversationBusy) {
+			return Retry("conversation_busy"), err
+		}
 		// ErrConflict here means request_keys already holds this (scope, key) with a
 		// different content hash. Treating it as retryable would loop forever, so it
 		// is recorded as a rejection and acknowledged.
@@ -158,6 +207,11 @@ func (i *Intake) Admit(ctx context.Context, e Event) (Ack, error) {
 			return i.reject(e, "invalid_task", err)
 		}
 		return Retry("admission_failed"), err
+	}
+	// A signal, not a delivery: this only tells the person the message arrived.
+	// Sent after admission so a rejected event does not react to itself.
+	if e.ReplyTo != nil && e.ReplyTo.Conversation != "" {
+		i.signal(e.Instance, SignalParams{Instance: e.Instance, Route: *e.ReplyTo, State: SignalWorking, TaskID: task.ID})
 	}
 	occurred := ""
 	if !e.OccurredAt.IsZero() {
@@ -242,6 +296,130 @@ func (i *Intake) reject(e Event, code string, cause error) (Ack, error) {
 	}
 	i.logf("input %q rejected event %q: %s (%v)", e.Instance, e.EventID, code, cause)
 	return Reject(code), cause
+}
+
+// KindCommand marks an event that asks Sun to do something rather than say
+// something. The adapter parses the user's text; Sun only acts on it.
+const KindCommand = "command"
+
+// command executes an adapter command and answers it.
+//
+// The command names are fixed here, not in each adapter, so /stop means the same
+// thing on every channel and a new adapter cannot invent its own semantics.
+func (i *Intake) command(ctx context.Context, e Event) (Ack, error) {
+	if err := ctx.Err(); err != nil {
+		return Retry("cancelled"), err
+	}
+	inst, err := i.Inspect(e.Instance)
+	if err != nil {
+		return i.reject(e, "unknown_instance", err)
+	}
+	bot, err := i.resolveBot(inst, e.Target)
+	if err != nil {
+		return i.reject(e, "unknown_target", err)
+	}
+	scope := "input:" + e.Instance
+	sessionID := "input:" + e.Instance + ":" + e.ReplyTo.Conversation
+
+	switch strings.TrimSpace(e.Content.Text) {
+	case "stop":
+		ref, err := i.Store.ConversationBySession(bot.ID, scope, sessionID)
+		if err != nil {
+			return Retry("store_unavailable"), err
+		}
+		if ref.ConversationID == "" {
+			return Accept("", false), nil
+		}
+		taskID, err := i.Store.CancelActiveTurn(ref.ConversationID)
+		if err != nil {
+			return Retry("cancel_failed"), err
+		}
+		ack := Accept(taskID, false)
+		ack.Reply = &CommandReply{Text: "Stopped."}
+		if taskID == "" {
+			ack.Reply.Text = "Nothing to stop."
+		}
+		return ack, nil
+
+	case "new":
+		if err := i.Store.ResetConversation(bot.ID, scope, sessionID); err != nil {
+			return Retry("store_unavailable"), err
+		}
+		ack := Accept("", false)
+		ack.Reply = &CommandReply{Text: "Started a new conversation."}
+		return ack, nil
+
+	case "models":
+		// The list is the bots this instance may reach: its own bot plus everyone
+		// in its contacts. Offering a bot the instance cannot address would produce
+		// a button that always fails.
+		runnable, err := i.Store.ListContacts(inst.BotID)
+		if err != nil {
+			return Retry("store_unavailable"), err
+		}
+		choices := []CommandChoice{{ID: bot.Alias, Label: bot.Name}}
+		for _, contact := range runnable {
+			other, err := i.Store.GetBot(contact.Target)
+			if err != nil || !other.Enabled {
+				continue
+			}
+			choices = append(choices, CommandChoice{ID: other.Alias, Label: other.Name})
+		}
+		ack := Accept("", false)
+		ack.Reply = &CommandReply{Text: "Which bot should answer here?", Choices: choices, Active: bot.Alias}
+		return ack, nil
+	}
+	return i.reject(e, "unknown_command", fmt.Errorf("%w: %q", ErrInvalidCommand, e.Content.Text))
+}
+
+// admitTurn admits one user turn in an input conversation.
+//
+// AdmitConversationTask requires the full completed transcript plus one new user
+// turn, so the earlier turns are replayed from the store. That is what makes a
+// conversation continuous: the same session id keeps resolving to the same
+// conversation, and the agent sees the messages that came before.
+//
+// A conversation whose previous turn has not settled yet comes back as
+// ErrConflict. The caller treats that as retryable, so a fast second message
+// queues behind the first instead of overwriting its history.
+func (i *Intake) admitTurn(scope string, bot store.Bot, e Event, rendered []byte) (store.Task, bool, error) {
+	sessionID := "input:" + e.Instance + ":" + e.ReplyTo.Conversation
+
+	var fields struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(rendered, &fields) != nil {
+		return store.Task{}, false, fmt.Errorf("conversation turn: %w", store.ErrInvalid)
+	}
+
+	var messages []chatinput.Message
+	previous, err := i.Store.ConversationBySession(bot.ID, scope, sessionID)
+	if err != nil {
+		return store.Task{}, false, err
+	}
+	if previous.ConversationID != "" {
+		if messages, err = i.Store.ConversationMessages(previous.ConversationID); err != nil {
+			return store.Task{}, false, err
+		}
+	}
+	messages = append(messages, chatinput.Message{Role: "user", Content: fields.Text})
+
+	// The model field is not decoration: chatinput.Parse requires it to equal the
+	// bot's alias exactly, and admission rejects the turn otherwise.
+	chat, err := json.Marshal(chatinput.Input{Model: bot.Alias, Messages: messages})
+	if err != nil {
+		return store.Task{}, false, err
+	}
+	var payload map[string]json.RawMessage
+	if json.Unmarshal(rendered, &payload) != nil {
+		return store.Task{}, false, fmt.Errorf("conversation turn: %w", store.ErrInvalid)
+	}
+	payload["chat"] = chat
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return store.Task{}, false, err
+	}
+	return i.Store.AdmitConversationTask(bot.ID, scope, e.EventID, sessionID, body)
 }
 
 // resolveBot finds the recipient: the event's target if it named one, otherwise

@@ -15,6 +15,11 @@ var (
 	ErrConflict          = errors.New("conflict")
 	ErrInvalid           = errors.New("invalid input or transition")
 	ErrDisabled          = errors.New("bot disabled")
+	// ErrConversationBusy means a conversation's previous turn has not settled, so
+	// another turn cannot extend it yet. It is deliberately distinct from
+	// ErrConflict: a duplicate request key is permanent and must be acknowledged,
+	// while a busy conversation clears on its own and the upstream should retry.
+	ErrConversationBusy = errors.New("conversation has an unsettled turn")
 	ErrWorkspaceRequired = errors.New("runner default workspace required")
 )
 

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"tresorbot/internal/chatinput"
 	"tresorbot/internal/config"
 	"tresorbot/internal/environments/hostjs"
 	"tresorbot/internal/store"
@@ -182,12 +183,14 @@ func Open(o Options) (*Manager, error) {
 		Wake:             o.Wake,
 		Logf:             o.Logf,
 		Inspect:          m.instances,
+		Signal:           m.signal,
 	}
 	pump := o.Pump
 	if pump == nil {
 		pump = NewPump(deliveryStore{store: o.Store}, host)
 		pump.Logf = o.Logf
 		pump.Routes = m.routeForTask
+		pump.Signal = m.signal
 	}
 	m.Pump = pump
 	ingress := o.Ingress
@@ -318,6 +321,22 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// signal forwards a status to the adapter that owns the instance.
+//
+// A signal is never allowed to affect the work: the adapter is best-effort, and a
+// missing instance or a stopped host is reported once at debug level rather than
+// surfaced as an error the operator would think they had to act on.
+func (m *Manager) signal(instance string, p SignalParams) {
+	if m == nil || m.Host == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Host.Signal(ctx, p); err != nil && !errors.Is(err, ErrClosed) {
+		m.logf("input %q could not show status %q: %v", instance, p.State, err)
+	}
+}
+
 // resolve validates one instance's settings against its manifest.
 func (m *Manager) resolve(inst store.EnvironmentInstance, info EnvironmentInfo) (resolvedInstance, error) {
 	var values map[string]any
@@ -446,6 +465,21 @@ func (s intakeStore) QueuedTaskCount(botID string) (int, error) {
 }
 func (s intakeStore) AdmitTask(botID, scope, key string, input []byte) (store.Task, bool, error) {
 	return s.store.AdmitTask(botID, scope, key, input)
+}
+func (s intakeStore) AdmitConversationTask(botID, scope, key, sessionID string, input []byte) (store.Task, bool, error) {
+	return s.store.AdmitConversationTask(botID, scope, key, sessionID, input)
+}
+func (s intakeStore) ConversationBySession(botID, scope, sessionID string) (store.ConversationRef, error) {
+	return s.store.ConversationBySession(botID, scope, sessionID)
+}
+func (s intakeStore) ConversationMessages(conversationID string) ([]chatinput.Message, error) {
+	return s.store.ConversationMessages(conversationID)
+}
+func (s intakeStore) CancelActiveTurn(conversationID string) (string, error) {
+	return s.store.CancelActiveTurn(conversationID)
+}
+func (s intakeStore) ResetConversation(botID, scope, sessionID string) error {
+	return s.store.ResetConversation(botID, scope, sessionID)
 }
 
 // deliveryStore adapts *store.Store to the Pump's narrower interface.
