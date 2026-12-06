@@ -177,6 +177,20 @@ var adapterNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9/_-]{0,63}$`)
 // Verification happens before anything is written: a bundle whose digest does
 // not match is never extracted, so a failed install cannot leave a half-written
 // adapter that the host would then try to load.
+// AllowFixtureEnv lets an install read from a local HTTP fixture.
+//
+// It exists so an install can be tested end to end without publishing a release.
+// Setting it is a deliberate act on a development machine; it is never read from
+// config, and it only relaxes the scheme, not the digest check.
+const AllowFixtureEnv = "TRESORBOT_ALLOW_FIXTURE"
+
+func localFixtureAllowed(scheme string) bool {
+	if scheme != "http" {
+		return false
+	}
+	return strings.TrimSpace(os.Getenv(AllowFixtureEnv)) != ""
+}
+
 func Install(ctx context.Context, in InstallInput) (Installed, error) {
 	if in.SHA256 != "" {
 		raw, err := hex.DecodeString(in.SHA256)
@@ -185,7 +199,13 @@ func Install(ctx context.Context, in InstallInput) (Installed, error) {
 		}
 	}
 	u, err := url.Parse(in.URL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return Installed{}, errors.New("adapter URL must be public HTTPS without credentials or fragment")
+	}
+	// HTTPS is required unless the caller opted into a local fixture. The opt-in is
+	// a process environment variable, so a production Sun cannot be talked into
+	// plaintext by a config file or a request body.
+	if u.Scheme != "https" && !localFixtureAllowed(u.Scheme) {
 		return Installed{}, errors.New("adapter URL must be public HTTPS without credentials or fragment")
 	}
 	dir := in.Dir

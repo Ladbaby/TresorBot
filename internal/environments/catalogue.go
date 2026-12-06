@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -21,7 +22,30 @@ const OfficialRepo = "Ladbaby/TresorBot-environments"
 // officialReleaseBase is the release the catalogue is read from. It tracks
 // "latest" rather than a pinned tag on purpose: the point of fetching at runtime
 // is that a new adapter ships without a new Sun binary.
-var officialReleaseBase = "https://github.com/" + OfficialRepo + "/releases/latest/download"
+const officialReleaseBase = "https://github.com/" + OfficialRepo + "/releases/latest/download"
+
+// OfficialBaseEnv overrides where the official catalogue is read from.
+//
+// This exists so an install can be exercised end to end against a local fixture
+// server: publishing a release merely to test one is a public, irreversible act
+// on a real repository, and the only thing a real release proves that a fixture
+// does not is GitHub's redirect chain, which does not change per version.
+//
+// It is read from the environment only, never from config: a Sun that silently
+// installed from somewhere else because of a config file would be a supply-chain
+// hole, whereas an operator who exported a variable knows what they did.
+const OfficialBaseEnv = "TRESORBOT_OFFICIAL_BASE"
+
+// officialBase is the base URL in force for this process.
+func officialBase() string {
+	if override := strings.TrimSpace(os.Getenv(OfficialBaseEnv)); override != "" {
+		return strings.TrimRight(override, "/")
+	}
+	return officialReleaseBase
+}
+
+// OfficialBaseURL reports the base the catalogue would use, for diagnostics.
+func OfficialBaseURL() string { return officialBase() }
 
 // CatalogueMaxBytes bounds digests.txt. It holds one short line per adapter, so
 // anything near this limit is not a digest list.
@@ -88,6 +112,17 @@ func redirectPolicy(req *http.Request, via []*http.Request) error {
 		return fmt.Errorf("refusing to follow redirect to %s: not https", req.URL.Redacted())
 	}
 
+	// An explicit override means the operator is pointing Sun at their own fixture,
+	// so the fixture's host is the authority for this process. Without that, a
+	// local test server could not serve the bundles it advertises.
+	if override := strings.TrimSpace(os.Getenv(OfficialBaseEnv)); override != "" {
+		if base, err := url.Parse(override); err == nil && base.Hostname() != "" {
+			if req.URL.Hostname() == base.Hostname() {
+				return nil
+			}
+		}
+	}
+
 	host := req.URL.Hostname()
 	if officialAssetHosts[host] {
 		return nil
@@ -150,12 +185,13 @@ func FetchCatalogue(ctx context.Context, client *http.Client) ([]CatalogueEntry,
 		client = Client()
 	}
 
-	body, err := fetchSmall(ctx, client, officialReleaseBase+"/digests.txt", CatalogueMaxBytes)
+	base := officialBase()
+	body, err := fetchSmall(ctx, client, base+"/digests.txt", CatalogueMaxBytes)
 	if err != nil {
 		return nil, err
 	}
 
-	entries, err := ParseCatalogue(body, officialReleaseBase)
+	entries, err := ParseCatalogue(body, base)
 	if err != nil {
 		return nil, err
 	}
