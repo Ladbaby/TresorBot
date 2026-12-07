@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 )
@@ -206,7 +207,7 @@ func (s *Store) ClaimNext(botID, runnerID string) (Assignment, error) {
 // runner-less bots like the Worker). claimTask rejects wrong-runner pins and
 // enforces per-bot FIFO, so ineligible candidates are skipped without breaking
 // ordering. Returns ErrNotFound when nothing is claimable.
-func (s *Store) ClaimNextForRunner(runnerID string) (Assignment, error) {
+func (s *Store) ClaimNextForRunner(runnerID string, localBots ...string) (Assignment, error) {
 	if runnerID == "" {
 		return Assignment{}, ErrInvalid
 	}
@@ -215,7 +216,31 @@ func (s *Store) ClaimNextForRunner(runnerID string) (Assignment, error) {
 		return Assignment{}, e
 	}
 	defer tx.Rollback()
-	rows, e := tx.Query(`SELECT t.id FROM tasks t JOIN task_order o ON o.task_id=t.id WHERE t.state='queued' AND (t.target_runner_id=? OR t.target_runner_id IS NULL) ORDER BY o.position`, runnerID)
+	// A bot whose chat Sun answers itself is excluded here, but only for its
+	// unpinned turns. Without this, its queued chat turn matches
+	// "target_runner_id IS NULL" and an Earth claims it, producing a second,
+	// contradictory answer to a message Sun is already answering. A task pinned to
+	// this runner must still be claimable: pinning is an explicit request for this
+	// machine (SendToEarth), and excluding it would leave the task queued forever.
+	query := `SELECT t.id FROM tasks t JOIN task_order o ON o.task_id=t.id
+		WHERE t.state='queued' AND (t.target_runner_id=? OR t.target_runner_id IS NULL)`
+	args := []any{runnerID}
+	if len(localBots) > 0 {
+		placeholders := "?" + strings.Repeat(",?", len(localBots)-1)
+		// Only top-level, unpinned chat turns are withheld from runners. Delegated
+		// children are excluded too, but by parent_id: a child is work the sender
+		// asked an Earth to do, and it is routinely unpinned because an unpinned
+		// child follows the bot's default runner. Without the parent_id clause a
+		// child of a Sun-answered bot matched this exclusion and was also skipped
+		// by local chat (which refuses children) -- so nothing claimed it and the
+		// sending turn waited forever on work that had not started.
+		query += ` AND NOT (t.target_runner_id IS NULL AND COALESCE(t.parent_id,'')='' AND t.bot_id IN (` + placeholders + `))`
+		for _, id := range localBots {
+			args = append(args, id)
+		}
+	}
+	query += ` ORDER BY o.position`
+	rows, e := tx.Query(query, args...)
 	if e != nil {
 		return Assignment{}, e
 	}

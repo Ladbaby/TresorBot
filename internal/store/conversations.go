@@ -83,10 +83,48 @@ func (s *Store) CancelActiveTurn(conversationID string) (string, error) {
 		// Already settled; nothing to stop.
 		return "", nil
 	}
+	// A turn Sun is answering itself has no runner to tell. CancelTask exists to
+	// send a remote machine a stop request and leave the task in "cancelling"
+	// until that machine reports back; for a local turn nothing would ever
+	// report, so the task would sit in cancelling forever and every later
+	// message in the conversation would be refused as an unsettled turn. Stop it
+	// outright instead.
+	if task.AssignmentID == "" {
+		if err := s.stopLocalTask(taskID); err != nil {
+			return "", err
+		}
+		return taskID, nil
+	}
 	if err := s.CancelTask(taskID); err != nil {
 		return "", err
 	}
 	return taskID, nil
+}
+
+// stopLocalTask ends a turn Sun is running itself.
+//
+// It is deliberately allowed to move straight to cancelled, skipping the
+// cancelling state, because there is no remote side that could acknowledge the
+// request. The result records why, so the delivery pump can tell the person the
+// answer was stopped rather than leaving them waiting for one.
+func (s *Store) stopLocalTask(taskID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	t, err := getTask(tx, taskID)
+	if err != nil {
+		return err
+	}
+	if terminal(t.State) {
+		return nil
+	}
+	result := []byte(`{"code":"stopped","message":"Stopped at the owner's request."}`)
+	if _, err = tx.Exec(`UPDATE tasks SET state='cancelled',cancel_requested=1,result=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND state NOT IN('completed','failed','cancelled')`, result, taskID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ConversationMessages replays a conversation's settled transcript.
@@ -185,25 +223,46 @@ func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input
 		if err != nil {
 			return Task{}, false, err
 		}
-		if previous.State != "completed" || previous.CancelRequested {
-			// Not terminal: the turn ahead of this one is still running (or was
-			// cancelled and will settle), and the caller should retry.
+		// A turn is only in the way while it can still produce an answer. A
+		// cancelled turn cannot: nothing will ever append to the transcript for it,
+		// so treating it as busy rejected every later message in the conversation
+		// for good. CancelRequested is not consulted separately for that reason --
+		// a cancelled task is terminal, and a turn that was asked to stop but is
+		// still running is caught by the state check.
+		if previous.State != "completed" && previous.State != "cancelled" && previous.State != "failed" {
+			// Still running: the caller should retry rather than drop the message.
 			return Task{}, false, ErrConversationBusy
 		}
-		// A changed bot/workspace must not silently reuse another execution context.
-		if string(previous.Snapshot) != string(snapshot(bot)) {
+		if previous.CancelRequested && previous.State == "completed" {
+			// The owner stopped it, but the model answered anyway before the stop
+			// arrived. The answer is in the transcript, so the next turn can build
+			// on it; there is nothing to wait for.
+			previous.CancelRequested = false
+		}
+		// A changed bot must not silently reuse another execution context.
+		if !sameExecutionContext(previous.Snapshot, bot) {
 			return Task{}, false, ErrConflict
 		}
 		var old struct {
 			Chat chatinput.Input `json:"chat"`
 		}
+		if json.Unmarshal(previousInput, &old) != nil {
+			return Task{}, false, ErrConflict
+		}
+		// Only a completed turn contributed an assistant message. A cancelled or
+		// failed one produced nothing to replay, so appending an empty assistant
+		// turn would make the transcript permanently unreadable: every later
+		// message would fail the prefix check and the conversation could never
+		// continue. The user's own text is still in old.Chat.Messages, which is
+		// what keeps their earlier words in context.
 		var result struct {
 			Text string `json:"text"`
 		}
-		if json.Unmarshal(previousInput, &old) != nil || json.Unmarshal(previous.Result, &result) != nil {
-			return Task{}, false, ErrConflict
+		answered := previous.State == "completed" && json.Unmarshal(previous.Result, &result) == nil && result.Text != ""
+		expected := append([]chatinput.Message(nil), old.Chat.Messages...)
+		if answered {
+			expected = append(expected, chatinput.Message{Role: "assistant", Content: result.Text})
 		}
-		expected := append(append([]chatinput.Message(nil), old.Chat.Messages...), chatinput.Message{Role: "assistant", Content: result.Text})
 		if len(chat.Messages) != len(expected)+1 || !reflect.DeepEqual(chat.Messages[:len(expected)], expected) || chat.Messages[len(expected)].Role != "user" {
 			return Task{}, false, ErrConflict
 		}

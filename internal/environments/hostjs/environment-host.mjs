@@ -93,6 +93,12 @@ class RunningInstance {
   constructor({ name, environment, peer, settings, revision }) {
     this.name = name;
     this.environment = environment;
+    // The digest of the code this instance is actually running. reload() swaps
+    // the catalogue entry when a file changes, but a started instance keeps the
+    // module it imported, and Node caches ES modules by URL for the process
+    // lifetime. Without this, editing an adapter and reconciling left the old code
+    // running until Sun restarted -- which looked exactly like a broken feature.
+    this.digest = environment?.digest ?? "";
     this.peer = peer;
     this.settings = settings ?? {};
     this.revision = revision ?? 0;
@@ -147,6 +153,7 @@ class RunningInstance {
     // and Telegram answers that with "Conflict: terminated by other getUpdates
     // request" forever.
     if (this.adapter && !this.stopped) return;
+    this.digest = this.environment?.digest ?? "";
     this.adapter = await this.environment.createInstance(this.context());
     this.stopped = false;
     await this.adapter.start(this.settings);
@@ -328,6 +335,26 @@ class InputHost {
     }
     const existing = this.instances.get(name);
     if (existing) {
+      // The catalogue entry is the code on disk; the instance is the code it
+      // imported. When they differ the adapter was edited (or reinstalled) while
+      // the host was running, so the instance must be rebuilt or it keeps serving
+      // the old behaviour.
+      if (existing.digest !== (environment.digest ?? "")) {
+        await this.stopInstance(name);
+        this.instances.set(
+          name,
+          new RunningInstance({
+            name,
+            environment,
+            peer: this.peer,
+            settings: params?.settings ?? {},
+            revision: params?.revision ?? 0,
+          }),
+        );
+        this.writer.result(id, { configured: true, reloaded: true });
+        return;
+      }
+      existing.environment = environment;
       await existing.reconfigure(params?.settings ?? {}, params?.revision ?? 0);
       this.writer.result(id, { configured: true, reconfigured: true });
       return;

@@ -26,6 +26,20 @@ export function describeError(cause) {
 }
 
 /** Loads one input directory, returning its record or throwing a clear error. */
+// digestOf hashes an adapter's manifest and entry file together, matching what
+// loadEnvironment reports. It is computed before the import so the URL can carry
+// it as a cache-busting value.
+async function digestOf(dir) {
+  try {
+    const manifest = await readFile(join(dir, "environment.json"), "utf8");
+    const entry = JSON.parse(manifest).entry;
+    const source = await readFile(join(dir, entry), "utf8");
+    return createHash("sha256").update(manifest).update("\0").update(source).digest("hex").slice(0, 16);
+  } catch {
+    return Date.now();
+  }
+}
+
 export async function loadEnvironment(dir, { bust = 0 } = {}) {
   const manifestPath = join(dir, MANIFEST);
   const raw = await readFile(manifestPath, "utf8");
@@ -125,7 +139,14 @@ export async function discover(dir) {
     // owner for something they did not install.
     if (!hasManifest(environmentDir)) continue;
     try {
-      environments.push(await loadEnvironment(environmentDir));
+      // Bust by digest, not by a counter: Node caches an ES module by URL for the
+      // life of the process, so importing the same path again after the file
+      // changed silently returns the old module. An adapter that was edited or
+      // reinstalled therefore kept running its previous behaviour until the host
+      // restarted, which is indistinguishable from a broken adapter. The digest
+      // is the content, so an unchanged file reuses the cached module and a
+      // changed one gets a fresh import.
+      environments.push(await loadEnvironment(environmentDir, { bust: await digestOf(environmentDir) }));
     } catch (cause) {
       const reason = cause instanceof ProtocolError ? cause.message : describeError(cause);
       problems[entry.name] = reason;

@@ -81,6 +81,14 @@ type Config struct {
 	PiTools             []string `yaml:"pi_tools"`
 	IntegrationToken    string   `yaml:"integration_token"`
 	GatewayURL          string   `yaml:"gateway_url"`
+	// ChatURL is Tresor's HTTP root used to answer a chat message directly,
+	// the way a desktop client would. With it set, a chat turn is not dispatched
+	// to an Earth: Sun asks the model itself under the bot's alias. Leave it
+	// empty to keep sending every message to a runner.
+	ChatURL string `yaml:"chat_url"`
+	// ChatAPIKey is a Tresor proxy key, not the integration token. It only ever
+	// authenticates ordinary chat completions.
+	ChatAPIKey string `yaml:"chat_api_key"`
 	GatewayBindingID    string   `yaml:"gateway_binding_id"` // Deprecated: accepted for old YAML; resolved IDs are never taken from this field.
 	GatewayControlToken string   `yaml:"gateway_control_token"`
 

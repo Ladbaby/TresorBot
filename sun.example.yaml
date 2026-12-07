@@ -8,6 +8,13 @@ integration_token: "replace-with-service-token"
 gateway_control_token: "replace-with-control-token"
 gateway_url: "http://127.0.0.1:11510"
 
+# Where Sun sends a chat message when it answers one itself, and the key it uses.
+# This is Tresor's HTTP root and an ordinary proxy key: Sun is acting as a chat
+# client, so the model name it sends is the bot's alias. Leave both out to keep
+# sending every message to an Earth instead.
+# chat_url: "http://127.0.0.1:11510"
+# chat_api_key: "your-tresor-proxy-key"
+
 
 # environments:
 #   enabled: true

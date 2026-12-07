@@ -317,6 +317,36 @@ func (s *Store) ListContacts(id string) ([]Contact, error) {
 }
 func snapshot(b Bot) []byte { data, _ := json.Marshal(b); return data }
 
+// sameExecutionContext reports whether a stored task snapshot still describes the
+// bot the turn is being admitted for.
+//
+// It exists because the snapshot is not immutable once written: AssignTask fills
+// in the runner's default workspace when the bot has none of its own and writes
+// that back. A bot with no explicit workspace therefore has a stored snapshot
+// whose workspace is the runner's default while the bot row still reads empty, so
+// comparing the two byte for byte rejected every second turn of every such
+// conversation with ErrConflict -- which surfaced as duplicate_key_conflict and
+// lost the message. Every other field is still compared: a real change of bot,
+// adapter or instructions must not be silently ignored.
+func sameExecutionContext(stored []byte, bot Bot) bool {
+	var previous Bot
+	if json.Unmarshal(stored, &previous) != nil {
+		return false
+	}
+	if previous.ID != bot.ID || previous.Alias != bot.Alias ||
+		previous.Adapter != bot.Adapter || previous.Instructions != bot.Instructions ||
+		previous.RunnerID != bot.RunnerID {
+		return false
+	}
+	// A workspace mismatch matters only when both sides name one. An empty side
+	// means "unset, use the runner default", which AssignTask resolves to any
+	// non-empty path it likes.
+	if previous.Workspace != "" && bot.Workspace != "" && previous.Workspace != bot.Workspace {
+		return false
+	}
+	return true
+}
+
 // WorkerAlias is the fixed alias of the built-in Worker bot. It is always
 // present and always a permitted recipient for every enabled bot.
 const WorkerAlias = "bot/worker"

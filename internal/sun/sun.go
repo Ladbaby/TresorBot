@@ -13,6 +13,7 @@ import (
 	"tresorbot/internal/api"
 	"tresorbot/internal/bottools"
 	"tresorbot/internal/config"
+	"tresorbot/internal/directchat"
 	"tresorbot/internal/environments"
 	"tresorbot/internal/memory"
 	"tresorbot/internal/ownerauth"
@@ -31,6 +32,7 @@ type Application struct {
 	sessions     *ownerauth.Store
 	hub          *runnertransport.Hub
 	dispatch     *dispatchLoop
+	localchat    *localChat
 	environments *environments.Manager
 	closeOnce    sync.Once
 	closeErr     error
@@ -118,6 +120,24 @@ func Open(c config.Config) (*Application, error) {
 	// admits tasks and the reply pump reads settled ones. A failure here is logged
 	// and the subsystem stays off: a missing node binary or a broken input
 	// catalogue must not stop the owner's dashboard from starting.
+	// Chat is answered here, not on an Earth. A bot is a conversation identity; an
+	// Earth runs work that needs a machine. When no chat endpoint is configured the
+	// worker stays nil and every turn is dispatched to a runner exactly as before,
+	// so an existing deployment is unchanged.
+	if chatCfg, ok := directChatConfig(c); ok {
+		client, cerr := directchat.New(chatCfg)
+		if cerr != nil {
+			log.Printf("chat will be sent to an Earth: %v", cerr)
+			app.localchat = nil
+		} else {
+			app.localchat = newLocalChat(s, client, log.Printf)
+			// Everything that can produce work must know chat is Sun's to answer:
+			// the dispatcher so it does not hand the turn to a runner, and the
+			// admission path so a new message wakes the worker immediately.
+			app.dispatch.handlesLocally = func(string) bool { return true }
+			app.dispatch.Wake()
+		}
+	}
 	app.environments, err = environments.Open(environments.OptionsFromConfig(c, s, app.dispatch.Wake))
 	if err != nil {
 		log.Printf("environments disabled: %v", err)
@@ -163,6 +183,19 @@ func (a *Application) IngressHandler() http.Handler {
 	return mux
 }
 
+// directChatConfig decides whether Sun can answer a chat itself.
+//
+// The endpoint is Tresor's HTTP root and the key is an ordinary proxy key: this
+// is a client request, not the integration's signed control channel. Both must be
+// present, because half a configuration is a mistake worth reporting rather than
+// a reason to silently fall back to an Earth.
+func directChatConfig(c config.Config) (directchat.Config, bool) {
+	if c.ChatURL == "" && c.ChatAPIKey == "" {
+		return directchat.Config{}, false
+	}
+	return directchat.Config{BaseURL: c.ChatURL, APIKey: c.ChatAPIKey}, true
+}
+
 func (a *Application) Close() error {
 	a.closeOnce.Do(func() {
 		// Inputs stop first: the host holds upstream connections and in-flight
@@ -175,6 +208,9 @@ func (a *Application) Close() error {
 			cancel()
 		}
 		hubErr := a.hub.Close()
+		// Chat stops before the store closes: an answer being written must finish
+		// or be abandoned, not race the database shutting down.
+		a.localchat.Close()
 		a.dispatch.Close()
 		a.closeErr = errors.Join(environmentsErr, hubErr, a.sessions.Close(), a.memory.Close(), a.store.Close())
 	})

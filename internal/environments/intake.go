@@ -318,6 +318,13 @@ func (i *Intake) command(ctx context.Context, e Event) (Ack, error) {
 	if err != nil {
 		return i.reject(e, "unknown_target", err)
 	}
+	// A command with no conversation has nothing to act on: /stop names a turn
+	// and /new names a conversation. Reaching the deref below without this check
+	// panicked the whole intake path, which takes every other instance's messages
+	// down with it.
+	if e.ReplyTo == nil || e.ReplyTo.Conversation == "" {
+		return i.reject(e, "command_without_conversation", fmt.Errorf("%w: command needs a conversation", ErrInvalidEvent))
+	}
 	scope := "input:" + e.Instance
 	sessionID := "input:" + e.Instance + ":" + e.ReplyTo.Conversation
 
@@ -350,20 +357,37 @@ func (i *Intake) command(ctx context.Context, e Event) (Ack, error) {
 		return ack, nil
 
 	case "models":
-		// The list is the bots this instance may reach: its own bot plus everyone
-		// in its contacts. Offering a bot the instance cannot address would produce
-		// a button that always fails.
+		// The list belongs to the instance, not to whatever is currently selected.
+		// Building it from the resolved target made it drift: after switching to
+		// another bot, that bot became the head of the list AND was still in the
+		// contacts, so it appeared twice and the bot the instance actually belongs
+		// to disappeared -- leaving no way back.
+		//
+		// The target only decides which entry is marked active.
+		own, err := i.Store.GetBot(inst.BotID)
+		if err != nil {
+			return Retry("store_unavailable"), err
+		}
+		choices := []CommandChoice{}
+		seen := map[string]bool{}
+		add := func(b store.Bot) {
+			if b.Alias == "" || seen[b.Alias] || !b.Enabled {
+				return
+			}
+			seen[b.Alias] = true
+			choices = append(choices, CommandChoice{ID: b.Alias, Label: b.Name})
+		}
+		add(own)
 		runnable, err := i.Store.ListContacts(inst.BotID)
 		if err != nil {
 			return Retry("store_unavailable"), err
 		}
-		choices := []CommandChoice{{ID: bot.Alias, Label: bot.Name}}
 		for _, contact := range runnable {
-			other, err := i.Store.GetBot(contact.Target)
-			if err != nil || !other.Enabled {
+			other, cerr := i.Store.GetBot(contact.Target)
+			if cerr != nil {
 				continue
 			}
-			choices = append(choices, CommandChoice{ID: other.Alias, Label: other.Name})
+			add(other)
 		}
 		ack := Accept("", false)
 		ack.Reply = &CommandReply{Text: "Which bot should answer here?", Choices: choices, Active: bot.Alias}

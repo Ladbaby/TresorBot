@@ -18,6 +18,9 @@ type Transport interface {
 type Scheduler struct {
 	Store     *store.Store
 	Transport Transport
+	// LocalBots are bots whose chat is answered by Sun itself. Their queued turns
+	// must not be claimed by a runner, or the same message gets two answers.
+	LocalBots []string
 }
 
 func (s Scheduler) DispatchNext(ctx context.Context, botID, runnerID string) (store.Assignment, error) {
@@ -48,7 +51,7 @@ func (s Scheduler) DispatchNextForRunner(ctx context.Context, runnerID string) (
 	if s.Transport == nil || !s.Transport.Available(runnerID) {
 		return store.Assignment{}, ErrUnavailable
 	}
-	assignment, err := s.Store.ClaimNextForRunner(runnerID)
+	assignment, err := s.Store.ClaimNextForRunner(runnerID, s.LocalBots...)
 	if err != nil {
 		return assignment, err
 	}

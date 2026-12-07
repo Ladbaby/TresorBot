@@ -15,7 +15,12 @@ type dispatchLoop struct {
 	transport        scheduler.Transport
 	cancelAssignment func(context.Context, store.Assignment) error
 	cleanupGateway   func(context.Context) error
-	wake             chan struct{}
+	// handlesLocally reports whether Sun will answer this bot's queued chat turn
+	// itself. Without it the dispatcher and the local worker race for the same
+	// row, and whichever wins decides whether the user's message is answered by
+	// the bot they picked or by an Earth they did not.
+	handlesLocally func(botID string) bool
+	wake           chan struct{}
 	cleanupWake      chan struct{}
 	cleanupDone      chan struct{}
 	cancel           context.CancelFunc
@@ -97,6 +102,15 @@ func (d *dispatchLoop) pass(ctx context.Context) {
 		return
 	}
 	s := scheduler.Scheduler{Store: d.store, Transport: d.transport}
+	if d.handlesLocally != nil {
+		if bots, berr := d.store.ListBots(); berr == nil {
+			for _, b := range bots {
+				if d.handlesLocally(b.ID) {
+					s.LocalBots = append(s.LocalBots, b.ID)
+				}
+			}
+		}
+	}
 	// First present each available runner with the tasks it can claim: SendToEarth
 	// pins and unowned defaults (e.g. runner-less bots like the Worker). This runs
 	// before the bot-default loop so a pin wins before default dispatch consumes
@@ -119,6 +133,11 @@ func (d *dispatchLoop) pass(ctx context.Context) {
 			return
 		}
 		if !b.Enabled || b.RunnerID == "" {
+			continue
+		}
+		if d.handlesLocally != nil && d.handlesLocally(b.ID) {
+			// Chat is Sun's to answer. Skipping the bot here is what stops a
+			// second, contradictory answer being produced on an Earth.
 			continue
 		}
 		// A bot may run several tasks at once (the Worker runs hundreds), so keep
