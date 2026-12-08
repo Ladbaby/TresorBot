@@ -14,6 +14,7 @@
 package directchat
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -74,14 +75,38 @@ type request struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages"`
 	Stream   bool      `json:"stream"`
+	// IncludeUsage asks for token counts on the final frame. A buffered reply
+	// carries them in a usage block; its stream equivalent is off unless asked
+	// for, and without it the gateway cannot attribute the turn's cost.
+	StreamOptions struct {
+		IncludeUsage bool `json:"include_usage"`
+	} `json:"stream_options"`
 }
 
+// response and streamChunk cover both shapes the endpoint can answer with: a
+// buffered completion, and the SSE frames a streaming one sends instead.
 type response struct {
 	Model   string `json:"model"`
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
 		} `json:"message"`
+		FinishReason string `json:"finish_reason"`
+	} `json:"choices"`
+	Error *struct {
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+// streamChunk is one SSE frame's data payload. Only the visible answer is read:
+// reasoning_content is thinking the model did not address to the user, and tool
+// call fragments are executed by the gateway, so neither belongs in a reply.
+type streamChunk struct {
+	Model   string `json:"model"`
+	Choices []struct {
+		Delta struct {
+			Content string `json:"content"`
+		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Error *struct {
@@ -138,7 +163,15 @@ func (c *Client) Chat(ctx context.Context, alias string, messages []Message) (Re
 		return Reply{}, errors.New("a chat needs at least one message")
 	}
 
-	body, err := json.Marshal(request{Model: alias, Messages: messages, Stream: false})
+	// The turn is requested as a stream even though Sun waits for the whole
+	// answer. Buffer or stream, Sun holds the reply until it is complete; asking
+	// for a stream costs nothing here and is the only way the gateway can
+	// measure how fast the model actually decoded. A buffered request gives it
+	// no timing window, so the log shows "N/A token/s decode" for every bot
+	// turn -- the one thing an operator looks at when a bot feels slow.
+	reqBody := request{Model: alias, Messages: messages, Stream: true}
+	reqBody.StreamOptions.IncludeUsage = true
+	body, err := json.Marshal(reqBody)
 	if err != nil {
 		return Reply{}, err
 	}
@@ -150,6 +183,7 @@ func (c *Client) Chat(ctx context.Context, alias string, messages []Message) (Re
 		return Reply{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
 
 	resp, err := c.cfg.Client.Do(req)
@@ -158,26 +192,45 @@ func (c *Client) Chat(ctx context.Context, alias string, messages []Message) (Re
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	// An error is answered as JSON whatever the request asked for, so a failure
+	// is read as one body before the success path decides how to read the rest.
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		reply, err := bufferedReply(resp.Body)
+		if err != nil {
+			return Reply{}, fmt.Errorf("the model returned status %d", resp.StatusCode)
+		}
+		// Prefer the server's own message: it names the real problem (bad alias,
+		// exhausted downstream) far better than a status code.
+		return Reply{}, fmt.Errorf("the model refused the request: %s", reply)
+	}
+	return readReply(resp.Body)
+}
+
+// readReply reads whichever shape came back. The Accept header is a request,
+// not a promise: a gateway that does not stream answers with ordinary JSON, and
+// treating that as an empty stream would turn a working turn into a failure.
+func readReply(body io.Reader) (Reply, error) {
+	buffered := bufio.NewReaderSize(body, 4096)
+	head, err := buffered.Peek(1)
+	if err != nil {
+		if err == io.EOF {
+			return Reply{}, errors.New("the model returned no answer")
+		}
+		return Reply{}, fmt.Errorf("could not read the model's reply: %w", err)
+	}
+	if head[0] != '{' {
+		return streamedReply(buffered)
+	}
+	raw, err := io.ReadAll(io.LimitReader(buffered, MaxResponseBytes+1))
 	if err != nil {
 		return Reply{}, fmt.Errorf("could not read the model's reply: %w", err)
 	}
 	if int64(len(raw)) > MaxResponseBytes {
 		return Reply{}, errors.New("the model's reply was too large")
 	}
-
 	var parsed response
-	decodeErr := json.Unmarshal(raw, &parsed)
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		// Prefer the server's own message: it names the real problem (bad alias,
-		// exhausted downstream) far better than a status code.
-		if decodeErr == nil && parsed.Error != nil && parsed.Error.Message != "" {
-			return Reply{}, fmt.Errorf("the model refused the request: %s", parsed.Error.Message)
-		}
-		return Reply{}, fmt.Errorf("the model returned status %d", resp.StatusCode)
-	}
-	if decodeErr != nil {
-		return Reply{}, fmt.Errorf("the model's reply was not JSON: %w", decodeErr)
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return Reply{}, fmt.Errorf("the model's reply was not JSON: %w", err)
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
 		return Reply{}, fmt.Errorf("the model refused the request: %s", parsed.Error.Message)
@@ -185,13 +238,89 @@ func (c *Client) Chat(ctx context.Context, alias string, messages []Message) (Re
 	if len(parsed.Choices) == 0 {
 		return Reply{}, errors.New("the model returned no answer")
 	}
+	return finalReply(parsed.Model, parsed.Choices[0].Message.Content, parsed.Choices[0].FinishReason)
+}
 
+// bufferedReply pulls the server's error message out of a JSON body, for the
+// non-2xx path where only the wording matters.
+func bufferedReply(body io.Reader) (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(body, MaxResponseBytes+1))
+	if err != nil {
+		return "", err
+	}
+	var parsed response
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", err
+	}
+	if parsed.Error != nil && parsed.Error.Message != "" {
+		return parsed.Error.Message, nil
+	}
+	return "", errors.New("no error message")
+}
+
+// streamedReply reassembles the answer from SSE frames.
+//
+// The closing [DONE] is required, not decorative: a stream cut short by a dying
+// connection would otherwise look like a complete, shorter answer, and Sun would
+// store it as the turn's result. finish_reason is accepted in its place because
+// the gateway can end a turn with the reasons attached to the last answer frame.
+func streamedReply(body io.Reader) (Reply, error) {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 4096), int(MaxResponseBytes))
+	var answer strings.Builder
+	model, finish := "", ""
+	terminated, sawFrame := false, false
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "[DONE]" {
+			terminated = true
+			break
+		}
+		var chunk streamChunk
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			return Reply{}, fmt.Errorf("the model's reply was not readable: %w", err)
+		}
+		sawFrame = true
+		if chunk.Error != nil && chunk.Error.Message != "" {
+			return Reply{}, fmt.Errorf("the model refused the request: %s", chunk.Error.Message)
+		}
+		if chunk.Model != "" {
+			model = chunk.Model
+		}
+		for _, choice := range chunk.Choices {
+			answer.WriteString(choice.Delta.Content)
+			if choice.FinishReason != "" {
+				finish, terminated = choice.FinishReason, true
+			}
+		}
+		if int64(answer.Len()) > MaxResponseBytes {
+			return Reply{}, errors.New("the model's reply was too large")
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return Reply{}, fmt.Errorf("could not read the model's reply: %w", err)
+	}
+	if !sawFrame {
+		return Reply{}, errors.New("the model returned no answer")
+	}
+	if !terminated {
+		return Reply{}, errors.New("the model's answer was cut off before it finished")
+	}
+	return finalReply(model, answer.String(), finish)
+}
+
+// finalReply is the one place a collected answer becomes a Reply, so the empty
+// check cannot be skipped by one of the two wire shapes.
+func finalReply(model, text, finish string) (Reply, error) {
 	// An empty answer is a real outcome: the model stopped without saying
 	// anything. Reporting it as success would deliver a blank message, so the
 	// caller gets an explicit error it can turn into a retry or a visible failure.
-	text := parsed.Choices[0].Message.Content
 	if strings.TrimSpace(text) == "" {
-		return Reply{Model: parsed.Model, StopReason: parsed.Choices[0].FinishReason}, errors.New("the model returned an empty answer")
+		return Reply{Model: model, StopReason: finish}, errors.New("the model returned an empty answer")
 	}
-	return Reply{Text: text, Model: parsed.Model, StopReason: parsed.Choices[0].FinishReason}, nil
+	return Reply{Text: text, Model: model, StopReason: finish}, nil
 }
