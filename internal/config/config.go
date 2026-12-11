@@ -91,6 +91,10 @@ type Config struct {
 	ChatAPIKey string `yaml:"chat_api_key"`
 	GatewayBindingID    string   `yaml:"gateway_binding_id"` // Deprecated: accepted for old YAML; resolved IDs are never taken from this field.
 	GatewayControlToken string   `yaml:"gateway_control_token"`
+	// TresorConfigPath is where the gateway keeps its own configuration. Sun reads
+	// two values from it so the dashboard can register bots without anyone copying
+	// an admin password around. Empty means the default location.
+	TresorConfigPath string `yaml:"tresor_config_path"`
 
 	// LegacyAgents reports that flat node_path/pi_path/pi_cli_path/pi_tools keys
 	// were present. They are now ignored: adapter settings live beside the

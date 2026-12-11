@@ -19,6 +19,7 @@ import (
 	"tresorbot/internal/ownerauth"
 	"tresorbot/internal/runnertransport"
 	"tresorbot/internal/store"
+	"tresorbot/internal/tresor"
 )
 
 type Application struct {
@@ -164,7 +165,13 @@ func Open(c config.Config) (*Application, error) {
 	// environments are enabled.
 	app.bottools = app.newTools()
 
-	h := api.New(s, m, api.Options{OwnerAuth: sessions, AdminPassword: c.AdminPassword, BindAddr: c.BindAddr, MemoryRoot: c.MemoryRoot, RunnerStatus: app.hub.Status, RunnerChanged: app.hub.Invalidate, TasksChanged: app.dispatch.Wake, Environments: app.environments, EnvironmentsDir: environmentDir(c)})
+	// The dashboard can make a bot routable in Tresor. This is the only place the
+	// gateway is contacted: no bot tool may change routing, because that would let a
+	// bot widen its own reach. When Tresor is not on this machine the dashboard says
+	// so plainly instead of offering an action that cannot work.
+	tresorAdmin, tresorPipeline := app.tresorAdmin(c)
+
+	h := api.New(s, m, api.Options{OwnerAuth: sessions, AdminPassword: c.AdminPassword, BindAddr: c.BindAddr, MemoryRoot: c.MemoryRoot, RunnerStatus: app.hub.Status, RunnerChanged: app.hub.Invalidate, TasksChanged: app.dispatch.Wake, Environments: app.environments, EnvironmentsDir: environmentDir(c), Tresor: tresorAdmin, TresorPipeline: tresorPipeline})
 	mux := http.NewServeMux()
 	if service != nil {
 		mux.Handle("/integration/", service)
@@ -197,6 +204,39 @@ func (a *Application) IngressHandler() http.Handler {
 		mux.Handle(environments.IngressPrefix, a.environments.Ingress)
 	}
 	return mux
+}
+
+// tresorAdmin reaches the model gateway so the dashboard can register a bot.
+//
+// Everything here is optional. A Sun without Tresor beside it is a working system
+// whose bots are routed by hand, so an unreachable gateway disables one dashboard
+// button rather than failing to start.
+func (a *Application) tresorAdmin(c config.Config) (api.TresorAdmin, string) {
+	path := c.TresorConfigPath
+	if path == "" {
+		path = tresor.DefaultConfigPath
+	}
+	cfg, err := tresor.ConfigFromFile(path)
+	if err != nil {
+		log.Printf("Tresor routing cannot be managed from the dashboard: %v", err)
+		return nil, ""
+	}
+	client, err := tresor.New(cfg)
+	if err != nil {
+		log.Printf("Tresor routing cannot be managed from the dashboard: %v", err)
+		return nil, ""
+	}
+	// The bridge calls Sun at its own bind address, which is where Tresor must send
+	// the request back to.
+	sunURL := "http://" + c.BindAddr
+	pipeline, err := tresor.PipelineJSON(sunURL, c.IntegrationToken, c.GatewayControlToken)
+	if err != nil {
+		// A rule can still be updated without a pipeline, so this only blocks creating
+		// one from scratch; the client is still worth having.
+		log.Printf("Tresor cannot create a routing rule for you: %v", err)
+		return client, ""
+	}
+	return client, pipeline
 }
 
 // directChatConfig decides whether Sun can answer a chat itself.

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"tresorbot/internal/environments"
 	"tresorbot/internal/memory"
 	"tresorbot/internal/ownerauth"
+	"tresorbot/internal/tresor"
 	"tresorbot/internal/store"
 )
 
@@ -34,6 +36,18 @@ type Options struct {
 	Environments *environments.Manager
 	// EnvironmentsDir is the catalogue path shown in the dashboard.
 	EnvironmentsDir string
+	// Tresor reaches the model gateway so the dashboard can make a bot routable.
+	// Nil means no gateway was found, which is reported rather than guessed at.
+	Tresor TresorAdmin
+	// TresorPipeline is the bridge pipeline used when Tresor needs a routing rule
+	// created for the first time.
+	TresorPipeline string
+}
+
+// TresorAdmin is the slice of the gateway the dashboard needs. It is an interface
+// so the API can be tested without a running Tresor.
+type TresorAdmin interface {
+	Register(ctx context.Context, req tresor.Request) (tresor.Report, error)
 }
 type API struct {
 	s        *store.Store
@@ -395,6 +409,16 @@ func (a *API) bots(w http.ResponseWriter, r *http.Request, p []string) {
 			respond(w, map[string]bool{"ok": true}, e)
 			return
 		}
+	}
+	if len(p) == 3 && p[2] == "register" {
+		// Making a bot routable is an owner action, never a bot's. It is offered here
+		// rather than as a bot tool so no bot can widen its own reach.
+		if r.Method != "POST" {
+			writeErr(w, 405, "method not allowed")
+			return
+		}
+		a.registerBot(w, r, p[1])
+		return
 	}
 	if len(p) == 3 && p[2] == "contacts" {
 		switch r.Method {
