@@ -33,6 +33,7 @@ type Application struct {
 	hub          *runnertransport.Hub
 	dispatch     *dispatchLoop
 	localchat    *localChat
+	followups    *followUpPump
 	environments *environments.Manager
 	closeOnce    sync.Once
 	closeErr     error
@@ -138,10 +139,25 @@ func Open(c config.Config) (*Application, error) {
 			app.dispatch.Wake()
 		}
 	}
-	app.environments, err = environments.Open(environments.OptionsFromConfig(c, s, app.dispatch.Wake))
+	// Admission wakes both workers. The dispatcher handles queued work and the
+	// chat worker answers turns; waking only the dispatcher left a fresh message
+	// waiting up to a couple of seconds for the chat worker's own sweep, which the
+	// user experiences as the bot being slow to start typing.
+	wakeAll := func() {
+		app.dispatch.Wake()
+		if app.localchat != nil {
+			app.localchat.Wake()
+		}
+	}
+	app.environments, err = environments.Open(environments.OptionsFromConfig(c, s, wakeAll))
 	if err != nil {
 		log.Printf("environments disabled: %v", err)
 		app.environments = nil
+	}
+	// A delegated answer that outlives the turn that asked for it is handed back
+	// to the conversation here. Without it a long task finishes and nobody is told.
+	if app.environments != nil {
+		app.followups = newFollowUpPump(s, app.environments.Intake, log.Printf)
 	}
 	// Rebuilt now that environments may exist: this is the handler every path
 	// shares, and it must carry the tool bridge or the meta-tools would claim no
@@ -209,7 +225,10 @@ func (a *Application) Close() error {
 		}
 		hubErr := a.hub.Close()
 		// Chat stops before the store closes: an answer being written must finish
-		// or be abandoned, not race the database shutting down.
+		// or be abandoned, not race the database shutting down. The follow-up pump
+		// is in the same position, and stops after the inputs so it cannot admit a
+		// turn against an intake that is already shut.
+		a.followups.Close()
 		a.localchat.Close()
 		a.dispatch.Close()
 		a.closeErr = errors.Join(environmentsErr, hubErr, a.sessions.Close(), a.memory.Close(), a.store.Close())

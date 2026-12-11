@@ -22,6 +22,10 @@ type Task struct {
 	// TargetRunnerID optionally pins where the task runs (SendToEarth). Empty
 	// means the bot's configured default runner decides, as before.
 	TargetRunnerID string
+	// Async marks delegated work the sender does not wait for. It is not a column:
+	// the fact lives in the dependency ledger, and this field is filled in on read
+	// so callers can tell a fire-and-forget child from one being waited on.
+	Async bool
 	// Summary, BotName and UpdatedAt are read-time context for the owner
 	// dashboard, not handled columns: Summary is the request in one line,
 	// BotName is how the running bot is labelled, and UpdatedAt is when the
@@ -116,7 +120,8 @@ type querier interface{ QueryRow(string, ...any) *sql.Row }
 
 func getTask(q querier, id string) (Task, error) {
 	var t Task
-	err := q.QueryRow(`SELECT id,bot_id,state,input,snapshot,result,COALESCE(current_assignment,''),epoch,cancel_requested,COALESCE(target_runner_id,'') FROM tasks WHERE id=?`, id).Scan(&t.ID, &t.BotID, &t.State, &t.Input, &t.Snapshot, &t.Result, &t.AssignmentID, &t.Epoch, &t.CancelRequested, &t.TargetRunnerID)
+	err := q.QueryRow(`SELECT id,bot_id,state,input,snapshot,result,COALESCE(current_assignment,''),epoch,cancel_requested,COALESCE(target_runner_id,''),
+		COALESCE((SELECT async FROM task_dependencies d WHERE d.child_id=tasks.id),0) FROM tasks WHERE id=?`, id).Scan(&t.ID, &t.BotID, &t.State, &t.Input, &t.Snapshot, &t.Result, &t.AssignmentID, &t.Epoch, &t.CancelRequested, &t.TargetRunnerID, &t.Async)
 	if err == sql.ErrNoRows {
 		err = ErrNotFound
 	}
@@ -170,9 +175,14 @@ func claimTask(tx *sql.Tx, id, runner string) (Assignment, error) {
 	if t.State != "queued" {
 		return Assignment{}, ErrInvalid
 	}
+	// Delegated work is authorized by a contact edge, and the parent must still
+	// exist -- but it need not still be waiting. A sender that asked for an answer
+	// later has already finished its own turn, and a child gated on that turn could
+	// never run. Requiring only that the parent is not terminal keeps abandoned work
+	// from being executed while letting an async sender move on.
 	if t.ParentID != "" {
 		var allowed int
-		if err = tx.QueryRow(`SELECT COUNT(*) FROM contacts c JOIN tasks p ON p.bot_id=c.sender WHERE p.id=? AND c.target=? AND p.state='waiting_child'`, t.ParentID, t.BotID).Scan(&allowed); err != nil {
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM contacts c JOIN tasks p ON p.bot_id=c.sender WHERE p.id=? AND c.target=? AND p.state NOT IN('failed','cancelled')`, t.ParentID, t.BotID).Scan(&allowed); err != nil {
 			return Assignment{}, err
 		}
 		if allowed != 1 {

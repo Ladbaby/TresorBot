@@ -49,6 +49,11 @@ func Open(path string) (*Store, error) {
 func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) Ping() error  { return s.db.Ping() }
 
+// supportedSchema is the newest migration this binary knows. A database from a
+// newer build is refused rather than silently half-read, and this constant must be
+// raised with every new migration or the daemon will not start on its own schema.
+const supportedSchema = 13
+
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -62,8 +67,8 @@ func (s *Store) migrate() error {
 	if err = tx.QueryRow(`SELECT COALESCE(MAX(version),0) FROM schema_migrations`).Scan(&version); err != nil {
 		return err
 	}
-	if version > 11 {
-		return fmt.Errorf("database schema %d is newer than supported version 11", version)
+	if version > supportedSchema {
+		return fmt.Errorf("database schema %d is newer than supported version %d", version, supportedSchema)
 	}
 	if version == 0 {
 		for _, q := range schemaV1 {
@@ -197,6 +202,41 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration 11: %w", err)
 		}
 		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(11)`); err != nil {
+			return err
+		}
+	}
+	if version < 12 {
+		// A delegated child can outlive the turn that asked for it. When it settles
+		// after that turn has ended, its answer becomes a new turn for the same
+		// conversation. This row marks that the hand-off already happened, so a
+		// replayed settle cannot answer twice.
+		//
+		// It is its own table rather than a column on environment_deliveries: those
+		// rows record a message sent to a user, and the delivery reconciler reads
+		// "has a row for this task" as "already sent". Reusing it would make an
+		// injected turn look like a delivered message and, worse, suppress the
+		// real delivery of the turn it injected.
+		if _, err = tx.Exec(`CREATE TABLE delegation_followups(child_id TEXT PRIMARY KEY REFERENCES tasks(id),created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
+			return fmt.Errorf("migration 12: %w", err)
+		}
+		// Existing settled children are marked as already handled: they belong to
+		// history, and answering them now would send the owner stale replies for
+		// work they have long since moved past.
+		if _, err = tx.Exec(`INSERT OR IGNORE INTO delegation_followups(child_id) SELECT c.id FROM task_dependencies d JOIN tasks c ON c.id=d.child_id WHERE c.state IN('completed','failed','cancelled','needs_attention')`); err != nil {
+			return fmt.Errorf("migration 12: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(12)`); err != nil {
+			return err
+		}
+	}
+	if version < 13 {
+		// Whether a delegated child was fire-and-forget has to survive a restart: a
+		// child whose sender is not waiting must stay claimable, and the daemon has
+		// no other record of that intent.
+		if _, err = tx.Exec(`ALTER TABLE task_dependencies ADD COLUMN async INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migration 13: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(13)`); err != nil {
 			return err
 		}
 	}

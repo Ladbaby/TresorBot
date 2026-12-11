@@ -2,6 +2,7 @@ package sun
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -89,7 +90,25 @@ func (a *Application) nativeTools() http.Handler {
 				return
 			}
 			a.dispatch.Wake()
-			payload, err = tools.AwaitChild(r.Context(), scope, child.ID)
+			// An async delegation is answered at once. The child is not gated on this
+			// turn, so it runs whether or not the sender is still here, and its result
+			// arrives as a later turn.
+			if child.Async {
+				reply(200, bottools.AcceptedPayload(child))
+				return
+			}
+			// Otherwise wait only briefly. A recipient that needs longer keeps working,
+			// and its answer is handed back to this conversation as a later turn, so
+			// the result no longer depends on this request staying alive.
+			payload, err = tools.AwaitChildWithin(r.Context(), scope, child.ID, bottools.DelegationWait)
+			if errors.Is(err, bottools.ErrChildStillRunning) {
+				reply(200, map[string]any{
+					"child_task_id": child.ID,
+					"status":        "accepted",
+					"note":          "The recipient is still working. Its answer will arrive as a separate message in this conversation.",
+				})
+				return
+			}
 			if err != nil {
 				fail(503, "delegation_uncertain")
 				return

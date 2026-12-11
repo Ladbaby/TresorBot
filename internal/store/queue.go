@@ -283,6 +283,13 @@ type ChildAdmissionFence struct {
 // replay hash of the delegated input.
 type ChildOptions struct {
 	TargetRunnerID string
+	// Async marks work the sender does not wait for. The sender's turn ends
+	// immediately and its answer arrives later as a separate message, so the child
+	// is not tied to a live parent turn: it is claimable once admitted, exactly as
+	// a fire-and-forget job would be. This mirrors how a spawn-and-yield caller
+	// behaves elsewhere -- the requester is not held open, and the child is not
+	// gated on it.
+	Async bool
 }
 
 func (s *Store) AdmitChild(parentID, targetID, operationID string, input []byte, opts ChildOptions, fences ...ChildAdmissionFence) (Task, error) {
@@ -343,7 +350,13 @@ func (s *Store) AdmitChild(parentID, targetID, operationID string, input []byte,
 	if e != nil {
 		return Task{}, e
 	}
-	if parent.CancelRequested || (parent.State != "running" && parent.State != "waiting_child") {
+	if parent.CancelRequested {
+		return Task{}, ErrConflict
+	}
+	// A waiting sender must still be live, because it is about to block on this
+	// child. An async sender has already answered and ended its turn, so requiring
+	// a live parent would make the very hand-off it asked for impossible.
+	if !opts.Async && parent.State != "running" && parent.State != "waiting_child" {
 		return Task{}, ErrConflict
 	}
 	var allowed int
@@ -378,11 +391,16 @@ func (s *Store) AdmitChild(parentID, targetID, operationID string, input []byte,
 	if _, e = tx.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state,parent_id,root_id,target_runner_id) VALUES(?,?,?,?,?,?,?,NULLIF(?,''))`, child.ID, child.BotID, child.Input, child.Snapshot, child.State, child.ParentID, child.RootID, child.TargetRunnerID); e != nil {
 		return Task{}, e
 	}
-	if _, e = tx.Exec(`INSERT INTO task_dependencies VALUES(?,?,?,?)`, parent.ID, child.ID, operationID, hash); e != nil {
+	if _, e = tx.Exec(`INSERT INTO task_dependencies(parent_id,child_id,operation_id,hash,async) VALUES(?,?,?,?,?)`, parent.ID, child.ID, operationID, hash, opts.Async); e != nil {
 		return Task{}, e
 	}
-	if _, e = tx.Exec(`UPDATE tasks SET state='waiting_child' WHERE id=?`, parent.ID); e != nil {
-		return Task{}, e
+	// Only a sender that is waiting needs to be marked as such. An async sender has
+	// already moved on, so leaving it running keeps its own answer flowing and stops
+	// the child from being gated on a turn that will never wait for it.
+	if !opts.Async {
+		if _, e = tx.Exec(`UPDATE tasks SET state='waiting_child' WHERE id=?`, parent.ID); e != nil {
+			return Task{}, e
+		}
 	}
 	cycle, e := hasWaitCycle(tx)
 	if e != nil {

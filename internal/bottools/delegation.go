@@ -97,7 +97,7 @@ func (h *Handler) DelegationDefinitions(botID string) ([]map[string]any, error) 
 	for _, c := range contacts {
 		targets = append(targets, c.Target)
 	}
-	definitions = append(definitions, map[string]any{"name": "TresorBotSendMessage", "description": "Send a message to a permitted bot and wait for its reply. Use TresorBotContactsList to discover recipients and TresorBotEarthList to choose where the recipient should run. Include only the context you intend to share; do not copy private history.", "parameters": map[string]any{"type": "object", "properties": map[string]any{"target_bot": map[string]any{"type": "string", "enum": targets}, "task": map[string]any{"type": "string", "maxLength": 32768}, "relevant_context": map[string]any{"type": "string", "maxLength": 32768}, "earth": map[string]any{"type": "string", "maxLength": 256, "description": "Optional Earth id or name to run the recipient on. Omit to use the bot's default."}}, "required": []string{"target_bot", "task", "relevant_context"}, "additionalProperties": false}, "operation": "execute-tool", "label": "TresorBotSendMessage"})
+	definitions = append(definitions, map[string]any{"name": "TresorBotSendMessage", "description": "Send a message to a permitted bot. Set async when the work is long: the recipient then works on its own and its answer arrives later as a separate message in this conversation, so reply to the user straight away. Otherwise this waits a short time for the reply, and if the recipient is still working when that runs out the answer also arrives later: tell the user you will report back and do not repeat the request. Use TresorBotContactsList to discover recipients and TresorBotEarthList to choose where the recipient should run. Include only the context you intend to share; do not copy private history.", "parameters": map[string]any{"type": "object", "properties": map[string]any{"target_bot": map[string]any{"type": "string", "enum": targets}, "task": map[string]any{"type": "string", "maxLength": 32768}, "relevant_context": map[string]any{"type": "string", "maxLength": 32768}, "earth": map[string]any{"type": "string", "maxLength": 256, "description": "Optional Earth id or name to run the recipient on. Omit to use the bot's default."}, "async": map[string]any{"type": "boolean", "description": "Set true when the work will take a long time. The recipient keeps working on its own and its answer arrives later as a separate message in this conversation, so you can reply to the user immediately instead of waiting."}}, "required": []string{"target_bot", "task", "relevant_context"}, "additionalProperties": false}, "operation": "execute-tool", "label": "TresorBotSendMessage"})
 	return definitions, nil
 }
 
@@ -158,9 +158,10 @@ func (h *Handler) PrepareDelegation(ctx context.Context, scope Scope, r Request)
 		Task    string `json:"task"`
 		Context string `json:"relevant_context"`
 		Earth   string `json:"earth"`
+		Async   bool   `json:"async"`
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(r.Arguments, &fields) != nil || (len(fields) != 3 && len(fields) != 4) {
+	if json.Unmarshal(r.Arguments, &fields) != nil || (len(fields) != 3 && len(fields) != 4 && len(fields) != 5) {
 		return store.Task{}, domain("invalid_arguments"), 400, nil
 	}
 	for _, name := range []string{"target_bot", "task", "relevant_context"} {
@@ -208,7 +209,7 @@ func (h *Handler) PrepareDelegation(ctx context.Context, scope Scope, r Request)
 	if !scope.DirectChat {
 		fences = append(fences, store.ChildAdmissionFence{RunnerID: scope.RunnerID, AssignmentID: scope.AssignmentID, ExecutionID: scope.ExecutionID, Epoch: scope.Epoch})
 	}
-	child, err := h.s.AdmitChild(g.TaskID, args.Target, r.OperationID, body, store.ChildOptions{TargetRunnerID: targetRunner}, fences...)
+	child, err := h.s.AdmitChild(g.TaskID, args.Target, r.OperationID, body, store.ChildOptions{TargetRunnerID: targetRunner, Async: args.Async}, fences...)
 	if err != nil {
 		switch {
 		case errors.Is(err, store.ErrConflict):
@@ -219,6 +220,19 @@ func (h *Handler) PrepareDelegation(ctx context.Context, scope Scope, r Request)
 		return store.Task{}, nil, 503, err
 	}
 	return child, nil, 200, nil
+}
+
+// AcceptedPayload is the answer to a delegation the sender should not wait for.
+//
+// It is deliberately not an error and not an empty result: the model needs to know
+// the work was accepted so it can tell the user, and the user needs nothing else
+// until the answer arrives on its own.
+func AcceptedPayload(child store.Task) map[string]any {
+	return map[string]any{
+		"child_task_id": child.ID,
+		"status":        "accepted",
+		"note":          "The recipient is working on this. Its answer will arrive as a separate message in this conversation.",
+	}
 }
 func (h *Handler) validateScope(scope Scope) (store.GatewayRegistration, error) {
 	if scope.DirectChat {
@@ -253,11 +267,47 @@ func validOperationID(id string) bool {
 	return true
 }
 
-// AwaitChild observes persistence only. Disconnection never cancels the child,
-// expires a slot, or treats needs_attention as a terminal outcome.
+// DelegationWait bounds how long a sending turn holds its request open waiting
+// for a recipient.
+//
+// Delegation used to wait indefinitely. That made the answer depend on the
+// sender's HTTP connection staying alive for as long as the recipient worked --
+// a long file read or a slow machine routinely outlived it, and the answer was
+// then lost even though the work had finished. The wait is now short enough to
+// answer quick work in the same breath and short enough that a lost connection
+// is rare, and anything slower is handed back to the conversation later.
+const DelegationWait = 45 * time.Second
+
+// ErrChildStillRunning reports that the wait elapsed with the recipient still
+// working. It is not a failure: the child is healthy and its answer will be
+// delivered separately, so callers must answer "on it" rather than report an
+// error the user would read as the work being lost.
+var ErrChildStillRunning = errors.New("child still running")
+
+// AwaitChild waits without a bound. It is kept for callers that genuinely must
+// see the outcome, and for tests; tool execution uses AwaitChildWithin.
 func (h *Handler) AwaitChild(ctx context.Context, scope Scope, id string) (any, error) {
+	return h.awaitChild(ctx, scope, id, 0)
+}
+
+// AwaitChildWithin waits at most wait for the child to settle, then reports
+// ErrChildStillRunning so the caller can answer "on it" and let the follow-up
+// arrive later.
+func (h *Handler) AwaitChildWithin(ctx context.Context, scope Scope, id string, wait time.Duration) (any, error) {
+	return h.awaitChild(ctx, scope, id, wait)
+}
+
+// awaitChild observes persistence only. Disconnection never cancels the child,
+// expires a slot, or treats needs_attention as a terminal outcome.
+func (h *Handler) awaitChild(ctx context.Context, scope Scope, id string, wait time.Duration) (any, error) {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	var deadline <-chan time.Time
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		deadline = timer.C
+	}
 	for {
 		g, err := h.validateScope(scope)
 		if err != nil {
@@ -285,6 +335,8 @@ func (h *Handler) AwaitChild(ctx context.Context, scope Scope, id string) (any, 
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		case <-deadline:
+			return nil, ErrChildStillRunning
 		case <-ticker.C:
 		}
 	}

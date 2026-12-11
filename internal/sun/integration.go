@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"tresorbot/internal/bottools"
@@ -159,7 +160,23 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 				if f, ok := w.(http.Flusher); ok {
 					f.Flush()
 				}
-				payload, e = tools.AwaitChild(r.Context(), scope, child.ID)
+				if child.Async {
+					_ = json.NewEncoder(w).Encode(map[string]any{"version": contracts.IntegrationVersion, "payload": bottools.AcceptedPayload(child)})
+					return
+				}
+				payload, e = tools.AwaitChildWithin(r.Context(), scope, child.ID, bottools.DelegationWait)
+				if errors.Is(e, bottools.ErrChildStillRunning) {
+					// Not an error: the recipient is healthy and still working, and its
+					// answer will arrive as a later turn. Reporting this as uncertain
+					// used to tell the sender the outcome was lost when nothing was.
+					payload = map[string]any{
+						"child_task_id": child.ID,
+						"status":        "accepted",
+						"note":          "The recipient is still working. Its answer will arrive as a separate message in this conversation.",
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"version": contracts.IntegrationVersion, "payload": payload})
+					return
+				}
 				if e != nil {
 					replyPayload := map[string]any{"error": map[string]any{"code": "delegation_uncertain", "message": "delegation outcome unavailable", "retryable": false}}
 					_ = json.NewEncoder(w).Encode(map[string]any{"version": contracts.IntegrationVersion, "payload": replyPayload})

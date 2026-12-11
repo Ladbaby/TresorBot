@@ -183,7 +183,8 @@ func (i *Intake) Admit(ctx context.Context, e Event) (Ack, error) {
 	var created bool
 	scope := "input:" + e.Instance
 	if e.ReplyTo != nil && e.ReplyTo.Conversation != "" {
-		task, created, err = i.admitTurn(scope, bot, e, rendered)
+		sessionID := "input:" + e.Instance + ":" + e.ReplyTo.Conversation
+		task, created, err = i.admitTurn(scope, bot, sessionID, e.EventID, rendered)
 	} else {
 		task, created, err = i.Store.AdmitTask(bot.ID, scope, e.EventID, rendered)
 	}
@@ -406,9 +407,7 @@ func (i *Intake) command(ctx context.Context, e Event) (Ack, error) {
 // A conversation whose previous turn has not settled yet comes back as
 // ErrConflict. The caller treats that as retryable, so a fast second message
 // queues behind the first instead of overwriting its history.
-func (i *Intake) admitTurn(scope string, bot store.Bot, e Event, rendered []byte) (store.Task, bool, error) {
-	sessionID := "input:" + e.Instance + ":" + e.ReplyTo.Conversation
-
+func (i *Intake) admitTurn(scope string, bot store.Bot, sessionID, key string, rendered []byte) (store.Task, bool, error) {
 	var fields struct {
 		Text string `json:"text"`
 	}
@@ -443,7 +442,7 @@ func (i *Intake) admitTurn(scope string, bot store.Bot, e Event, rendered []byte
 	if err != nil {
 		return store.Task{}, false, err
 	}
-	return i.Store.AdmitConversationTask(bot.ID, scope, e.EventID, sessionID, body)
+	return i.Store.AdmitConversationTask(bot.ID, scope, key, sessionID, body)
 }
 
 // resolveBot finds the recipient: the event's target if it named one, otherwise
