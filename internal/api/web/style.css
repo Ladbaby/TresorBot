@@ -6,7 +6,8 @@
  * three background steps and 1px borders rather than shadows.
  *
  * Dark is the default; light is the override below. Both are complete colour
- * sets, and the select arrow is a per-theme data URI so it flips too.
+ * sets. Every choice control is the themed dropdown below, so no native select
+ * arrow is themed here.
  */
 
 :root {
@@ -33,7 +34,6 @@
     --green-code: #7ee787;
     --input-bg: #0d1117;
     --modal-overlay: rgba(0, 0, 0, 0.6);
-    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%238b949e' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
     --sidebar-width: 230px;
     --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', 'Courier New', monospace;
 }
@@ -61,7 +61,6 @@
     --green-code: #1a7f37;
     --input-bg: #ffffff;
     --modal-overlay: rgba(0, 0, 0, 0.3);
-    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23656d76' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
 }
 
 * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -349,7 +348,7 @@ button[disabled] { opacity: 0.55; cursor: not-allowed; }
 label { display: block; margin-bottom: 0.9rem; font-size: 0.85rem; color: var(--text-secondary); }
 
 input[type="text"], input[type="url"], input[type="password"], input[type="number"],
-input:not([type]), select, textarea {
+input:not([type]), textarea {
     width: 100%;
     margin-top: 0.3rem;
     padding: 0.5rem 0.75rem;
@@ -361,21 +360,100 @@ input:not([type]), select, textarea {
     font-family: inherit;
 }
 
-input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+input:focus, textarea:focus { outline: none; border-color: var(--accent); }
 
 textarea { min-height: 6rem; resize: vertical; }
 textarea.code { font-family: var(--mono); font-size: 0.8rem; }
 
-select {
-    appearance: none;
-    -webkit-appearance: none;
-    -moz-appearance: none;
-    background-image: var(--select-arrow);
-    background-repeat: no-repeat;
-    background-position: right 0.75rem center;
-    background-size: 12px;
-    padding-right: 2rem;
+/* ============================================================
+   Dropdown
+   ============================================================
+
+   Ported from Tresor's routing-mode picker. A native <select> is not used: its
+   popup is drawn by the operating system and cannot be themed, so beside the
+   rest of the page it reads as a different widget. This is a trigger button
+   with a CSS chevron and a positioned listbox carrying a check on the current
+   choice. */
+
+.dropdown-field { margin-bottom: 0.9rem; }
+.dropdown-field .dropdown-label { display: block; font-size: 0.85rem; color: var(--text-secondary); }
+.field-row > .dropdown-field { flex: 1; min-width: 0; }
+.dropdown-picker { display: inline-flex; width: 100%; }
+
+.dropdown-trigger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.85rem;
+    width: 100%;
+    margin: 0.3rem 0 0;
+    padding: 0.5rem 0.75rem;
+    background: var(--input-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-size: 0.9rem;
+    line-height: 1.35;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    font-family: inherit;
+    transition: border-color 120ms, background 120ms;
 }
+.dropdown-trigger::after {
+    content: '';
+    width: 0.35rem;
+    height: 0.35rem;
+    border-right: 1.5px solid var(--text-secondary);
+    border-bottom: 1.5px solid var(--text-secondary);
+    transform: rotate(45deg) translateY(-2px);
+    flex-shrink: 0;
+}
+.dropdown-trigger:hover,
+.dropdown-trigger[aria-expanded="true"] { background: var(--bg-hover); border-color: var(--text-secondary); }
+.dropdown-trigger:focus-visible { outline: none; border-color: var(--accent); }
+.dropdown-trigger[aria-disabled="true"] { opacity: 0.6; cursor: wait; }
+
+.dropdown-menu {
+    position: fixed;
+    z-index: 1100;
+    /* Sized to content rather than pinned to a fixed width: option labels are
+       not fixed length ("Worker (bot/worker)" beside "pi"), and a hard width
+       either clipped the long ones or wasted space on the short ones. */
+    width: max-content;
+    min-width: 10rem;
+    max-width: min(24rem, calc(100vw - 16px));
+    max-height: 18rem;
+    overflow-y: auto;
+    padding: 0.3rem;
+    border: 1px solid var(--border-color);
+    border-radius: 9px;
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.16);
+}
+.dropdown-menu[hidden] { display: none; }
+
+.dropdown-option {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.8rem;
+    padding: 0.5rem 0.65rem;
+    border-radius: 5px;
+    font-size: 0.8rem;
+    font-weight: 500;
+    line-height: 1.35;
+    cursor: pointer;
+    /* One option per line: a label that wraps makes the rows uneven heights and
+       the selected check mark land on the first of two lines. */
+    white-space: nowrap;
+}
+.dropdown-option[aria-selected="true"] { color: var(--accent); background: var(--accent-bg); }
+.dropdown-option[aria-selected="true"]::after { content: '\2713'; font-size: 0.85rem; }
+.dropdown-option:hover,
+.dropdown-option:focus { background: var(--bg-hover); outline: none; }
+.dropdown-option:focus-visible { box-shadow: inset 0 0 0 1px var(--accent); }
 
 label.checkbox {
     display: flex;
@@ -568,9 +646,11 @@ tr:last-child td { border-bottom: none; }
     display: grid;
     grid-template-columns: 260px 1fr;
     gap: 1rem;
-    height: calc(100vh - 180px);
-    min-height: 480px;
     margin-top: 0.5rem;
+    /* Items stretch, so the column matches the pane's height. The pane grows
+       with its content and the page scrolls, rather than trapping a long
+       settings form behind an inner scrollbar. */
+    align-items: stretch;
 }
 
 .split-sidebar {
@@ -580,7 +660,12 @@ tr:last-child td { border-bottom: none; }
     border-radius: 10px;
     background: var(--bg-secondary);
     overflow: hidden;
-    min-height: 0;
+    /* Sticky keeps the list in view while a long pane scrolls. The column is
+       capped at the viewport so a long list scrolls inside it rather than
+       running past the bottom of the screen. */
+    position: sticky;
+    top: 1rem;
+    max-height: calc(100vh - 2rem);
 }
 
 .split-search { border-bottom: 1px solid var(--border-color); flex-shrink: 0; }
@@ -604,7 +689,9 @@ tr:last-child td { border-bottom: none; }
     margin: 0;
     padding: 0.35rem;
     overflow-y: auto;
-    flex: 1;
+    /* Grows to fill the column so the panel reads as one surface, and scrolls
+       on its own only once there are more rows than fit. */
+    flex: 1 1 auto;
     min-height: 0;
 }
 .split-list li {
@@ -687,9 +774,8 @@ tr:last-child td { border-bottom: none; }
     border: 1px solid var(--border-color);
     border-radius: 10px;
     background: var(--bg-secondary);
-    overflow-y: auto;
     padding: 1.5rem 1.75rem;
-    min-height: 0;
+    min-height: 24rem;
 }
 .split-detail-empty {
     display: flex;
@@ -733,6 +819,42 @@ tr:last-child td { border-bottom: none; }
 .split-detail .detail-edit-name:hover { border-color: var(--border-color); background: var(--bg-tertiary); }
 .split-detail .detail-edit-name:focus { outline: none; border-color: var(--accent); background: var(--bg-tertiary); }
 .split-detail .detail-edit-name::placeholder { color: var(--text-secondary); font-style: italic; }
+
+/* An issued credential and a revealed webhook belong beside the button that
+   produced them, not in a card of their own that pushes the page down. */
+.issue-block {
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 0.85rem 1rem;
+    margin-top: 0.75rem;
+}
+.issue-block strong { display: block; margin-bottom: 0.5rem; font-size: 0.85rem; }
+
+/* Advanced is closed by default: a webhook URL and the raw event log are for
+   diagnosing, not for everyday use, and open they bury the settings above. */
+.detail-advanced {
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    background: var(--bg-primary);
+    margin-bottom: 1.5rem;
+}
+.detail-advanced > summary {
+    padding: 0.65rem 0.9rem;
+    cursor: pointer;
+    font-size: 0.75rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+    list-style: none;
+}
+.detail-advanced > summary::-webkit-details-marker { display: none; }
+.detail-advanced > summary::after { content: '▾'; float: right; transition: transform 0.15s; }
+.detail-advanced[open] > summary::after { transform: rotate(180deg); }
+.detail-advanced > summary:hover { color: var(--text-primary); }
+.detail-advanced-content { padding: 0 0.9rem 0.5rem; }
+.detail-advanced-content .detail-section:first-child { margin-top: 0.25rem; }
 
 .detail-section { margin-bottom: 1.5rem; }
 .detail-section > .detail-label {
@@ -780,7 +902,15 @@ tr:last-child td { border-bottom: none; }
 .detail-delete:hover { color: var(--danger-hover); border-color: var(--danger); background: var(--danger-bg); }
 
 /* A read-only fact in the pane: label above, value below, no input chrome. */
-.fact-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 0.6rem; margin-bottom: 1.25rem; }
+.fact-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 0.6rem;
+    margin-bottom: 1.25rem;
+}
+/* Paths are long single tokens; give that tile room rather than letting the
+   column squeeze it until it breaks mid-word. */
+.fact-value-wide { grid-column: span 2; }
 .fact { background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: 8px; padding: 0.6rem 0.75rem; }
 .fact .fact-label {
     font-size: 0.68rem;
@@ -789,17 +919,50 @@ tr:last-child td { border-bottom: none; }
     color: var(--text-secondary);
     font-weight: 600;
 }
-.fact .fact-value { font-size: 0.88rem; color: var(--text-heading); margin-top: 0.15rem; overflow-wrap: anywhere; }
+.fact .fact-value {
+    font-size: 0.88rem;
+    color: var(--text-heading);
+    margin-top: 0.15rem;
+    /* A path is one token: breaking it mid-word ("worksp/ace") reads as a typo,
+       so it breaks at separators first and only then anywhere as a last resort. */
+    overflow-wrap: break-word;
+    word-break: normal;
+}
 
 @media (max-width: 900px) {
-    .split-layout {
-        grid-template-columns: 1fr;
-        grid-template-rows: minmax(180px, 240px) 1fr;
-        height: auto;
-    }
-    .split-sidebar { max-height: 240px; }
-    .split-detail { min-height: 60vh; }
+    .split-layout { grid-template-columns: 1fr; }
+    .split-sidebar { position: static; max-height: 240px; }
 }
+
+/* The installable catalogue is a disclosure: reference material consulted when
+   adding an environment, closed the rest of the time. */
+.catalog-disclosure {
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    background: var(--bg-secondary);
+    margin-top: 1rem;
+}
+.catalog-disclosure > summary {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.75rem 1rem;
+    cursor: pointer;
+    list-style: none;
+    font-weight: 600;
+    font-size: 0.9rem;
+    color: var(--text-heading);
+}
+.catalog-disclosure > summary::-webkit-details-marker { display: none; }
+.catalog-disclosure > summary::after { content: '▾'; margin-left: auto; color: var(--text-secondary); transition: transform 0.15s; }
+.catalog-disclosure[open] > summary::after { transform: rotate(180deg); }
+.catalog-disclosure > summary:hover { background: var(--bg-hover); border-radius: 10px; }
+.catalog-count {
+    font-weight: 400;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+.catalog-body { padding: 0 1rem 1rem; }
 
 /* ============================================================
    Status line

@@ -131,14 +131,139 @@ function checkbox(parent, label, checked) {
     return i;
 }
 
-function select(parent, label, options, value) {
-    const l = el('label', label);
-    const s = el('select');
-    for (const o of options) s.append(new Option(o.label, o.value));
-    if (value !== undefined) s.value = value;
-    l.append(s);
-    parent.append(l);
-    return s;
+// One dropdown is open at a time. Kept here so opening a second closes the
+// first, which is what a pointer user assumes after clicking somewhere else.
+let closeOpenMenu = null;
+let menuSeq = 0;
+
+// dropdown builds a select: a themed trigger plus a listbox.
+//
+// A native <select> is deliberately not used. Its popup is drawn by the
+// operating system and cannot be themed, so beside the rest of the page it
+// reads as a different widget -- the same reason Tresor's routing mode picker
+// is a button and a list. This mirrors that component: same classes, same
+// keyboard handling, same behaviour where a failed save reverts the label.
+//
+// options  [{label, value}]
+// onPick   called with the chosen value. The trigger shows the choice at once;
+//          if onPick throws, the label reverts so the control never claims a
+//          value the server rejected.
+function dropdown(parent, label, options, current, onPick) {
+    // Deliberately not a <label>: a label forwards clicks on anything inside it
+    // to its control, so clicking an option would also click the trigger and
+    // reopen the menu that was just dismissed.
+    const wrap = el('div', null, 'dropdown-field');
+    if (label) wrap.append(el('div', label, 'dropdown-label'));
+    const picker = el('div', null, 'dropdown-picker');
+    const trigger = el('button', null, 'dropdown-trigger');
+    trigger.type = 'button';
+    trigger.setAttribute('aria-haspopup', 'listbox');
+    trigger.setAttribute('aria-expanded', 'false');
+
+    const menu = el('div', null, 'dropdown-menu');
+    menu.id = 'dropdown-menu-' + (++menuSeq);
+    menu.hidden = true;
+    menu.setAttribute('role', 'listbox');
+    if (label) menu.setAttribute('aria-label', label);
+    trigger.setAttribute('aria-controls', menu.id);
+
+    let chosen = current;
+
+    function labelFor(value) {
+        const found = options.find(o => o.value === value);
+        return found ? found.label : (options[0] || {}).label || '';
+    }
+    function setLabel(value) {
+        const text = labelFor(value);
+        trigger.textContent = text;
+        trigger.setAttribute('aria-label', label ? label + ': ' + text : text);
+        items.forEach((item, i) => item.setAttribute('aria-selected', String(options[i].value === value)));
+    }
+
+    const items = options.map(({ value, label: text }) => {
+        const option = el('div', text, 'dropdown-option');
+        option.tabIndex = -1;
+        option.setAttribute('role', 'option');
+        option.setAttribute('aria-selected', String(value === current));
+        option.onclick = () => choose(value);
+        menu.append(option);
+        return option;
+    });
+
+    function dismiss(restoreFocus) {
+        menu.hidden = true;
+        trigger.setAttribute('aria-expanded', 'false');
+        document.removeEventListener('pointerdown', onOutside);
+        window.removeEventListener('resize', dismiss);
+        window.removeEventListener('scroll', onScroll, true);
+        if (closeOpenMenu === dismiss) closeOpenMenu = null;
+        if (restoreFocus && trigger.isConnected) trigger.focus();
+    }
+    const onOutside = (event) => { if (!picker.contains(event.target)) dismiss(); };
+    const onScroll = (event) => { if (!menu.contains(event.target)) dismiss(); };
+
+    function open() {
+        if (closeOpenMenu) closeOpenMenu();
+        menu.hidden = false;
+        trigger.setAttribute('aria-expanded', 'true');
+        // Fixed positioning against the trigger's own rectangle, flipped above
+        // when there is no room below, so a menu near the bottom stays visible.
+        const rect = trigger.getBoundingClientRect();
+        menu.style.left = Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8)) + 'px';
+        // Flip above the trigger when there is no room below, and clamp into the
+        // viewport in either direction: a control near the bottom of a long pane
+        // would otherwise open a menu that cannot be seen or reached.
+        const below = rect.bottom + menu.offsetHeight + 12 > window.innerHeight;
+        const top = below ? rect.top - menu.offsetHeight - 6 : rect.bottom + 6;
+        menu.style.top = Math.max(8, Math.min(top, window.innerHeight - menu.offsetHeight - 8)) + 'px';
+        closeOpenMenu = dismiss;
+        document.addEventListener('pointerdown', onOutside);
+        window.addEventListener('resize', dismiss);
+        window.addEventListener('scroll', onScroll, true);
+        const index = options.findIndex(o => o.value === current);
+        (items[index] || items[0]).focus();
+    }
+
+    async function choose(value) {
+        dismiss(true);
+        if (value === current) return;
+        const previous = current;
+        current = value;
+        setLabel(value);
+        if (!onPick) return;
+        try {
+            await onPick(value);
+        } catch (e) {
+            current = previous;
+            setLabel(previous);
+            say(e.message || String(e), true);
+        }
+    }
+
+    trigger.onclick = () => { if (menu.hidden) open(); else dismiss(true); };
+    picker.onkeydown = (event) => {
+        if (event.key === 'Escape') { if (!menu.hidden) { event.preventDefault(); dismiss(true); } return; }
+        if (event.key === 'Tab') { dismiss(true); return; }
+        if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+            event.preventDefault();
+            if (menu.hidden) { open(); if (event.key !== 'Home' && event.key !== 'End') return; }
+            const index = items.indexOf(document.activeElement);
+            const next = event.key === 'Home' ? 0
+                : event.key === 'End' ? items.length - 1
+                : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length;
+            items[next].focus();
+        } else if (!menu.hidden && (event.key === 'Enter' || event.key === ' ')) {
+            const index = items.indexOf(document.activeElement);
+            if (index >= 0) { event.preventDefault(); choose(options[index].value); }
+        }
+    };
+    picker.onfocusout = (event) => { if (!picker.contains(event.relatedTarget)) dismiss(); };
+
+    picker.append(trigger, menu);
+    wrap.append(picker);
+    parent.append(wrap);
+    setLabel(current);
+    return { trigger, get value() { return current; }, set: setLabel };
 }
 
 // secretField is an input that shows dots until asked.
@@ -314,6 +439,104 @@ function markLive(on) {
 /* ============================================================
    Task detail
    ============================================================ */
+
+/* ============================================================
+   Master-detail shell
+   ============================================================
+
+   Bots, Earth and Environments all have the same shape: a handful of things,
+   each with its own settings. They share one layout -- a searchable list on the
+   left, one detail pane on the right -- so the dashboard behaves the same way
+   wherever you are. The same shape as Tresor's Providers tab. */
+
+// masterDetail builds the shell. It returns the layout plus the pieces a caller
+// fills in, and keeps the row-rebuilding logic in one place so every tab filters
+// and selects identically.
+//
+// rows      [{ key, title, sub, on }] in display order; `on` is the ON/OFF pill,
+//           null to leave it off entirely
+// selected  a function returning the current key, not the key itself: the value
+//           has to be read at render time, or a rebuilt list keeps highlighting
+//           whatever was selected when the tab was first drawn
+// onSelect  called with the row key
+// addLabel  text for the dashed button that opens a creation pane
+// onAdd     called when that button is pressed
+function masterDetail({ placeholder, rows, selected, onSelect, addLabel, onAdd }) {
+    const layout = el('div', null, 'split-layout');
+    const sidebar = el('aside', null, 'split-sidebar');
+
+    const search = el('div', null, 'split-search');
+    const searchIn = el('input');
+    searchIn.type = 'search';
+    searchIn.placeholder = placeholder;
+    searchIn.autocomplete = 'off';
+    search.append(searchIn);
+    sidebar.append(search);
+
+    const list = el('ul', null, 'split-list');
+    sidebar.append(list);
+
+    if (addLabel) {
+        const add = el('button', addLabel, 'btn-add-sidebar');
+        add.type = 'button';
+        add.onclick = onAdd;
+        sidebar.append(add);
+    }
+
+    const detail = el('section', null, 'split-detail');
+    layout.append(sidebar, detail);
+
+    function renderList(all) {
+        const q = searchIn.value.toLowerCase().trim();
+        const shown = q
+            ? all.filter(r => (r.title + ' ' + (r.sub || '')).toLowerCase().includes(q))
+            : all;
+        list.replaceChildren();
+        if (!shown.length) {
+            list.append(el('li', all.length ? 'No matches' : 'Nothing here yet', 'split-empty'));
+            return;
+        }
+        for (const r of shown) {
+            const li = el('li');
+            li.classList.toggle('selected', r.key === selected());
+            const main = el('div', null, 'split-main');
+            // The first line is the thing itself; the second is context. The
+            // alias leads for a bot because that is how you address it.
+            main.append(el('div', r.title, 'split-name'));
+            if (r.sub) main.append(el('div', r.sub, 'split-sub'));
+            li.append(main);
+            if (r.on !== null && r.on !== undefined) {
+                li.append(el('span', r.on ? 'ON' : 'OFF', 'ds-on-pill' + (r.on ? '' : ' off')));
+            }
+            li.onclick = () => onSelect(r.key);
+            list.append(li);
+        }
+    }
+
+    searchIn.oninput = () => renderList(rows());
+    return { layout, detail, renderList, search: searchIn };
+}
+
+// openPane is the slide-over used for creation forms. A creation flow is a
+// short, self-contained conversation, so it does not belong in the detail pane
+// where it would compete with the thing already being edited.
+function openPane(title, build) {
+    openTask = '';
+    if (paneCloser) { paneCloser(); paneCloser = null; }
+    const pane = $('#pane');
+    pane.hidden = false;
+    const body = $('#pane-body');
+    const parts = [];
+    const head = el('div', null, 'pane-head');
+    head.append(el('h2', title));
+    const close = el('button', 'Close', 'btn-secondary');
+    close.type = 'button';
+    close.onclick = closePane;
+    head.append(close);
+    parts.push(head);
+    body.replaceChildren(...parts);
+    build(body, closePane);
+}
 
 // The pane's open streams are torn down when it closes or reopens, so a detail
 // view left behind cannot keep reading a response nobody is looking at.
@@ -523,71 +746,34 @@ async function tabBots() {
         return root;
     }
 
-    // Master-detail, the same shape as the Providers tab in Tresor. The list is
-    // how you switch between bots; the pane is where you work on one. Which bot
-    // is selected is view state, kept here rather than in the URL because the
-    // page has no router.
     if (!allBots.some(b => b.id === selectedBot)) selectedBot = allBots[0].id;
 
-    const layout = el('div', null, 'split-layout');
-    const sidebar = el('aside', null, 'split-sidebar');
-    const search = el('div', null, 'split-search');
-    const searchIn = el('input');
-    searchIn.type = 'search';
-    searchIn.placeholder = 'Search bots…';
-    searchIn.autocomplete = 'off';
-    search.append(searchIn);
-    const list = el('ul', null, 'split-list');
-    sidebar.append(search, list);
-    const addBtn = el('button', '＋ New bot', 'btn-add-sidebar');
-    addBtn.type = 'button';
-    addBtn.onclick = () => openCreateBot(earths);
-    sidebar.append(addBtn);
+    // The alias is the name you address the bot by, so it leads the row and the
+    // display name sits under it.
+    const rows = () => allBots.map(b => ({
+        key: b.id,
+        title: b.alias,
+        sub: b.name && b.name !== b.alias ? b.name : '',
+        on: b.enabled !== false,
+    }));
 
-    const detail = el('section', null, 'split-detail');
-    layout.append(sidebar, detail);
-    body.append(layout);
-
-    function renderList() {
-        const q = searchIn.value.toLowerCase().trim();
-        const rows = q ? allBots.filter(b => (b.name || '').toLowerCase().includes(q) || (b.alias || '').toLowerCase().includes(q)) : allBots;
-        list.replaceChildren();
-        if (!rows.length) {
-            list.append(el('li', 'No matches', 'split-empty'));
-            return;
-        }
-        for (const b of rows) {
-            const li = el('li');
-            li.classList.toggle('selected', b.id === selectedBot);
-            const main = el('div', null, 'split-main');
-            // The alias is the name you address the bot by, so it is the primary
-            // label and the display name sits under it.
-            main.append(el('div', b.alias, 'split-name'));
-            if (b.name && b.name !== b.alias) main.append(el('div', b.name, 'split-sub'));
-            li.append(main);
-            // A bot with no Earth still works; the pill reports on/off only, and
-            // the pane explains the Earth.
-            li.append(el('span', b.enabled === false ? 'OFF' : 'ON', 'ds-on-pill' + (b.enabled === false ? ' off' : '')));
-            li.onclick = () => {
-                selectedBot = b.id;
-                renderList();
-                renderDetail();
-            };
-            list.append(li);
-        }
-    }
+    const shell = masterDetail({
+        placeholder: 'Search bots…',
+        rows,
+        selected: () => selectedBot,
+        onSelect: (id) => { selectedBot = id; shell.renderList(rows()); renderDetail(); },
+        addLabel: '＋ New bot',
+        onAdd: () => openCreateBot(earths),
+    });
+    body.append(shell.layout);
 
     function renderDetail() {
         const b = allBots.find(x => x.id === selectedBot);
-        if (!b) {
-            detail.replaceChildren(el('div', 'Select a bot on the left.', 'split-detail-empty'));
-            return;
-        }
-        detail.replaceChildren(botDetail(b, allBots, earths));
+        if (!b) { shell.detail.replaceChildren(el('div', 'Select a bot on the left.', 'split-detail-empty')); return; }
+        shell.detail.replaceChildren(botDetail(b, allBots, earths));
     }
 
-    searchIn.oninput = renderList;
-    renderList();
+    shell.renderList(rows());
     renderDetail();
     return root;
 }
@@ -597,39 +783,28 @@ async function tabBots() {
 let selectedBot = '';
 
 function openCreateBot(earths) {
-    const pane = $('#pane');
-    pane.hidden = false;
-    const body = $('#pane-body');
-    const parts = [];
-    const head = el('div', null, 'pane-head');
-    head.append(el('h2', 'New bot'));
-    const close = el('button', 'Close', 'btn-secondary');
-    close.type = 'button';
-    close.onclick = closePane;
-    head.append(close);
-    parts.push(head);
-    parts.push(el('p', 'A bot is a conversation identity with its own instructions and memory. It needs no Earth to exist; an Earth is only where its work runs.', 'muted'));
+    openPane('New bot', (body, done) => {
+        body.append(el('p', 'A bot is a conversation identity with its own instructions and memory. It needs no Earth to exist; an Earth is only where its work runs.', 'muted'));
+        const aliasIn = field(body, 'Alias (what you address it by)', '');
+        const nameIn = field(body, 'Display name', '');
+        const adapterPick = dropdown(body, 'Agent adapter', adapterNames(earths, null).map(n => ({ label: n, value: n })), 'pi');
 
-    const aliasIn = field(body, 'Alias (what you address it by)', '');
-    const nameIn = field(body, 'Display name', '');
-    const adapterSel = select(body, 'Agent adapter', adapterNames(earths, null).map(n => ({ label: n, value: n })));
-    body.replaceChildren(...parts, aliasIn.parentElement, nameIn.parentElement, adapterSel.parentElement);
-
-    const actions = el('div', null, 'actions');
-    btn(actions, 'Create bot', async () => {
-        if (!aliasIn.value.trim() || !nameIn.value.trim()) throw new Error('Enter an alias and a display name.');
-        const created = await send('/bots', 'POST', {
-            alias: aliasIn.value.trim(),
-            name: nameIn.value.trim(),
-            adapter: adapterSel.value,
-            enabled: true,
-        });
-        if (created && created.id) selectedBot = created.id;
-        say('Bot created. Use “Make reachable” so Tresor routes its alias to Sun.');
-        closePane();
-        render();
-    }, 'btn-primary');
-    body.append(actions);
+        const actions = el('div', null, 'actions');
+        btn(actions, 'Create bot', async () => {
+            if (!aliasIn.value.trim() || !nameIn.value.trim()) throw new Error('Enter an alias and a display name.');
+            const created = await send('/bots', 'POST', {
+                alias: aliasIn.value.trim(),
+                name: nameIn.value.trim(),
+                adapter: adapterPick.value,
+                enabled: true,
+            });
+            if (created && created.id) selectedBot = created.id;
+            say('Bot created. Use “Make reachable” so Tresor routes its alias to Sun.');
+            done();
+            render();
+        }, 'btn-primary');
+        body.append(actions);
+    });
 }
 
 // botDetail is the right-hand pane for one bot. Everything that used to be a
@@ -737,16 +912,15 @@ function botDetail(b, allBots, earths) {
         });
     }
 
-    const earthSel = select(ident, 'Earth', [{ label: 'No Earth — the bot still answers', value: '' }].concat(earths.map(r => ({ label: r.name + (r.revoked ? ' (revoked)' : ''), value: r.id }))), b.runner_id || '');
-    earthSel.onchange = withBusy(earthSel, async () => {
-        try { await savePUT({ runner_id: earthSel.value }, 'Earth'); render(); }
-        catch (e) { say(e.message, true); earthSel.value = b.runner_id || ''; }
+    // The dropdown shows the new value immediately and reverts it if the save
+    // fails, so the handler does not need to restore the control itself.
+    dropdown(ident, 'Earth', [{ label: 'No Earth — the bot still answers', value: '' }].concat(earths.map(r => ({ label: r.name + (r.revoked ? ' (revoked)' : ''), value: r.id }))), b.runner_id || '', async (value) => {
+        await savePUT({ runner_id: value }, 'Earth');
+        render();
     });
 
-    const adapterSel = select(ident, 'Agent adapter', adapterNames(earths, b.runner_id, b.adapter).map(n => ({ label: n, value: n })), b.adapter || '');
-    adapterSel.onchange = withBusy(adapterSel, async () => {
-        try { await savePUT({ adapter: adapterSel.value }, 'Adapter'); }
-        catch (e) { say(e.message, true); adapterSel.value = b.adapter || ''; }
+    dropdown(ident, 'Agent adapter', adapterNames(earths, b.runner_id, b.adapter).map(n => ({ label: n, value: n })), b.adapter || '', async (value) => {
+        await savePUT({ adapter: value }, 'Adapter');
     });
 
     const shared = checkbox(ident, 'Allow writes to shared memory', b.shared_write);
@@ -823,7 +997,7 @@ function botDetail(b, allBots, earths) {
     const others = allBots.filter(x => x.id !== b.id);
     if (others.length) {
         const addRow = el('div', null, 'field-row');
-        const target = select(addRow, 'Bot to add', others.map(o => ({ label: o.name + ' (' + o.alias + ')', value: o.id })));
+        const target = dropdown(addRow, 'Bot to add', others.map(o => ({ label: o.name + ' (' + o.alias + ')', value: o.id })), others[0].id);
         const desc = field(addRow, 'What it is for', '');
         const addBtn = btn(addRow, 'Add', async () => {
             const rows = await req(path + '/contacts');
@@ -935,81 +1109,147 @@ async function tabAttention() {
 async function tabEarth() {
     const root = panel('Earth');
     const body = root.body;
-    body.append(el('p', 'An Earth is a machine that runs work. Register it here, give it a credential, and configure that Earth’s own local setup to connect outbound.', 'muted'));
-
-    const create = card();
-    create.append(el('h3', 'Register an Earth'));
-    const grid = el('div', null, 'field-row');
-    const name = field(grid, 'Name', '');
-    const register = btn(grid, 'Register', async () => {
-        if (!name.value.trim()) throw new Error('Enter an Earth name.');
-        await send('/runners', 'POST', { name: name.value.trim() });
-        say('Earth registered');
-        render();
-    }, 'btn-primary');
-    register.style.marginTop = '1.55rem';
-    create.append(grid);
-    body.append(create);
 
     const runners = await req('/runners');
+
     if (!runners.length) {
         body.append(empty('No Earths registered.', 'A bot works without one; this is only where dispatched work runs.', '🌍'));
+        const actions = el('div', null, 'actions');
+        btn(actions, '＋ Register the first Earth', () => openRegisterEarth(), 'btn-primary');
+        body.append(actions);
         return root;
     }
 
-    for (const r of runners) {
-        const c = card();
-        const head = el('div', null, 'card-head');
-        head.append(el('h3', r.name));
-        head.append(badge(r.revoked ? 'Revoked' : (r.status || 'Disconnected'), r.revoked ? 'danger' : (r.status === 'Connected' || r.status === 'connected' ? 'ok' : 'warn')));
-        c.append(head);
+    const earthStatus = (r) => {
+        if (r.revoked) return { text: 'Revoked', tone: 'danger', on: false };
+        const s = String(r.status || '').toLowerCase();
+        if (s === 'connected' || s === 'available' || s === 'online') return { text: r.status, tone: 'ok', on: true };
+        return { text: r.status || 'Disconnected', tone: 'warn', on: false };
+    };
 
-        const table = el('table');
-        const tbody = el('tbody');
-        for (const [k, v] of [
-            ['Platform', r.platform || 'Not reported'],
-            ['Default workspace', r.default_workspace || 'Not configured'],
-            ['Adapters', (r.adapters || []).join(', ') || 'None reported'],
-        ]) {
-            const tr = el('tr');
-            tr.append(el('th', k), el('td', String(v)));
-            tbody.append(tr);
-        }
-        table.append(tbody);
-        c.append(table);
-        c.append(el('p', 'Edit the default workspace on that Earth’s own local setup page.', 'hint'));
+    if (!runners.some(r => r.id === selectedEarth)) selectedEarth = runners[0].id;
 
-        if (!r.revoked) {
-            const actions = el('div', null, 'actions');
-            btn(actions, 'Issue or rotate credential', async () => {
-                if (!confirm('Issue a new credential? Any previous credential and connection will stop working.')) return;
-                const issued = await send('/runners/' + encodeURIComponent(r.id) + '/credential', 'POST', {});
-                // Shown once, in place, and never re-fetchable: Sun stores only a
-                // hash, so this is the only moment the value exists.
-                const show = card();
-                show.append(el('strong', 'Copy this into that Earth’s configuration. It is shown only now.'));
-                const token = field(show, 'Earth token', issued.runner_token);
-                token.readOnly = true;
-                // The Earth is configured by name; showing a UUID here would be
-                // asking the owner to copy something the config does not use.
-                const nameField = field(show, 'Earth name', r.name);
-                nameField.readOnly = true;
-                btn(show, 'Dismiss', () => show.remove(), 'btn-secondary');
-                c.append(show);
-            }, 'btn-secondary');
-            btn(actions, 'Revoke', async () => {
-                if (!confirm('Revoke this Earth? Processes it started may still be running.')) return;
-                await req('/runners/' + encodeURIComponent(r.id) + '/revoke', { method: 'POST' });
-                say('Earth revoked');
-                render();
-            }, 'btn-danger');
-            c.append(actions);
-        } else {
-            c.append(alertBox(el('div'), 'warn', 'Revoked', ['This Earth can no longer receive work. Register a new one to replace it.']));
-        }
-        body.append(c);
+    const rows = () => runners.map(r => ({
+        key: r.id,
+        title: r.name,
+        sub: r.platform ? r.platform + ' · ' + earthStatus(r).text : earthStatus(r).text,
+        on: earthStatus(r).on,
+    }));
+
+    const shell = masterDetail({
+        placeholder: 'Search Earths…',
+        rows,
+        selected: () => selectedEarth,
+        onSelect: (id) => { selectedEarth = id; shell.renderList(rows()); renderEarthDetail(); },
+        addLabel: '＋ Register Earth',
+        onAdd: () => openRegisterEarth(),
+    });
+    body.append(shell.layout);
+
+    function renderEarthDetail() {
+        const r = runners.find(x => x.id === selectedEarth);
+        if (!r) { shell.detail.replaceChildren(el('div', 'Select an Earth on the left.', 'split-detail-empty')); return; }
+        shell.detail.replaceChildren(earthDetail(r));
     }
+
+    // The shell filters against a snapshot, so it is rebuilt when a row changes.
+    shell.renderList(rows());
+    renderEarthDetail();
     return root;
+}
+
+// Which Earth the tab has selected, kept outside so returning to the tab lands
+// on the same machine.
+let selectedEarth = '';
+
+function openRegisterEarth() {
+    openPane('Register an Earth', (body, done) => {
+        body.append(el('p', 'An Earth is a machine that runs work. Registering it creates an identity; the machine then connects outbound using a credential you issue next.', 'muted'));
+        const name = field(body, 'Name', '');
+        const actions = el('div', null, 'actions');
+        btn(actions, 'Register', async () => {
+            if (!name.value.trim()) throw new Error('Enter an Earth name.');
+            const created = await send('/runners', 'POST', { name: name.value.trim() });
+            if (created && created.id) selectedEarth = created.id;
+            say('Earth registered. Issue its credential to connect it.');
+            done();
+            render();
+        }, 'btn-primary');
+        body.append(actions);
+    });
+}
+
+function earthDetail(r) {
+    const c = el('div');
+    const path = '/runners/' + encodeURIComponent(r.id);
+    const st = (() => {
+        if (r.revoked) return { text: 'Revoked', tone: 'danger' };
+        const s = String(r.status || '').toLowerCase();
+        return (s === 'connected' || s === 'available' || s === 'online')
+            ? { text: r.status, tone: 'ok' }
+            : { text: r.status || 'Disconnected', tone: 'warn' };
+    })();
+
+    const head = el('div', null, 'detail-header');
+    head.append(el('h2', r.name));
+    const headActions = el('div', null, 'header-actions');
+    headActions.append(badge(st.text, st.tone));
+    head.append(headActions);
+    c.append(head);
+
+    const facts = el('div', null, 'fact-grid');
+    for (const [label, value, wide] of [
+        ['Platform', r.platform || 'Not reported', false],
+        ['Default workspace', r.default_workspace || 'Not configured', true],
+        ['Adapters', (r.adapters || []).length ? r.adapters.join(', ') : 'None reported', false],
+    ]) {
+        const f = el('div', null, wide ? 'fact fact-value-wide' : 'fact');
+        f.append(el('div', label, 'fact-label'), el('div', value, 'fact-value'));
+        facts.append(f);
+    }
+    c.append(facts);
+
+    if (r.revoked) {
+        c.append(alertBox(el('div'), 'warn', 'Revoked', ['This Earth can no longer receive work. Register a new one to replace it.']));
+        return c;
+    }
+
+    // Reaching this machine ------------------------------------------------
+    const connect = el('div', null, 'detail-section');
+    connect.append(el('div', 'Connect it', 'detail-label'));
+    connect.append(el('p', 'The Earth connects outbound to Sun using a credential. Issuing a new one disconnects the old configuration immediately, so rotate only when you can update that machine.', 'hint'));
+    const credentialBox = el('div');
+    connect.append(credentialBox);
+
+    const connectActions = el('div', null, 'actions');
+    btn(connectActions, 'Issue or rotate credential', async () => {
+        if (!confirm('Issue a new credential? Any previous credential and connection will stop working.')) return;
+        const issued = await send(path + '/credential', 'POST', {});
+        // Shown once, in place, and never re-fetchable: Sun stores only a hash,
+        // so this is the only moment the value exists.
+        credentialBox.replaceChildren();
+        const show = el('div', null, 'issue-block');
+        show.append(el('strong', 'Copy these into that Earth’s configuration. They are shown only now.'));
+        const nameField = field(show, 'Earth name', r.name);
+        nameField.readOnly = true;
+        const token = field(show, 'Earth token', issued.runner_token);
+        token.readOnly = true;
+        btn(show, 'Dismiss', () => show.remove(), 'btn-secondary');
+        credentialBox.append(show);
+        say('Credential issued');
+    }, 'btn-primary');
+
+    btn(connectActions, 'Revoke', async () => {
+        if (!confirm('Revoke this Earth? Processes it started may still be running.')) return;
+        await req(path + '/revoke', { method: 'POST' });
+        say('Earth revoked');
+        render();
+    }, 'btn-danger');
+    connect.append(connectActions);
+    c.append(connect);
+
+    c.append(el('p', 'The default workspace is set on that Earth’s own local setup page.', 'hint'));
+    return c;
 }
 
 /* ============================================================
@@ -1026,81 +1266,136 @@ async function tabEnvironments() {
     const body = root.body;
     const [data, bots] = await Promise.all([req('/environments'), req('/bots')]);
     const catalogue = data.catalogue || [];
+    const instances = data.instances || [];
 
-    body.append(el('p', 'An environment is a surface the bot interacts with: a chat, a pull request, a schedule. Each instance binds one installed environment to one bot. An environment can both raise events and receive the results the bot produces.', 'muted'));
-
+    // Problems and the catalogue are state, not configuration, so they sit
+    // above the list where they are seen before anything is edited.
     if (!data.enabled) {
         body.append(alertBox(el('div'), 'warn', 'Environments are turned off', [
             'Add an environments section with enabled: true to the Sun configuration and restart to turn them on.',
         ]));
     }
-
     for (const [name, message] of Object.entries(data.problems || {})) {
         body.append(alertBox(el('div'), 'danger', 'Environment host problem: ' + name, [message]));
     }
 
-    body.append(installableSection(data, catalogue));
-
-    const add = card();
-    add.append(el('h3', 'Add an instance'));
-    const addRow = el('div', null, 'field-row');
-    const nameIn = field(addRow, 'Instance name', '');
-    const pick = select(addRow, 'Environment', catalogue.length
-        ? catalogue.map(i => ({ label: i.name + (i.version ? ' ' + i.version : '') + (i.healthy === false ? ' (broken)' : ''), value: i.name }))
-        : [{ label: 'None installed', value: '' }]);
-    const botSel = select(addRow, 'Bot', bots.length ? bots.map(b => ({ label: b.name + ' (' + b.alias + ')', value: b.id })) : [{ label: 'Create a bot first', value: '' }]);
-    add.append(addRow);
-
-    const settingsBox = el('div');
-    add.append(settingsBox);
-
-    // Settings are rendered from the environment's own descriptors, so one that
-    // adds a setting needs no change here.
-    let fields = {};
-    function renderNewSettings() {
-        settingsBox.replaceChildren();
-        fields = {};
-        const info = catalogue.find(x => x.name === pick.value);
-        if (!info) return;
-        if (info.description) settingsBox.append(el('p', info.description, 'muted'));
-        for (const d of (info.settings || [])) {
-            fields[d.key] = newSettingField(settingsBox, d, undefined);
-        }
-    }
-    renderNewSettings();
-    pick.onchange = renderNewSettings;
-
-    function collect(fields) {
-        const out = {};
-        for (const [key, entry] of Object.entries(fields)) collectOne(out, key, entry);
-        return out;
-    }
-
-    btn(add, 'Add instance', async () => {
-        if (!nameIn.value.trim()) throw new Error('Enter an instance name.');
-        if (!pick.value) throw new Error('Install an environment first.');
-        if (!botSel.value) throw new Error('Create a bot first.');
-        await send('/environments', 'POST', {
-            name: nameIn.value.trim(),
-            environment: pick.value,
-            bot_id: botSel.value,
-            enabled: true,
-            settings: collect(fields),
-        });
-        say('Instance added');
-        render();
-    }, 'btn-primary');
-    body.append(add);
-
-    const instances = data.instances || [];
     if (!instances.length) {
-        body.append(empty('No instances configured.', 'Install an input above, then bind it to a bot.', '🔌'));
+        body.append(empty(
+            'No instances configured.',
+            'A bot needs no environment to answer in Tresor. Connect one to reach it from a chat, a webhook or a schedule.',
+            '🔌'));
+        const actions = el('div', null, 'actions');
+        const add = btn(actions, '＋ Add the first instance', () => openAddInstance(data, catalogue, bots), 'btn-primary');
+        add.disabled = !catalogue.length;
+        if (!catalogue.length) actions.append(el('span', 'Install an environment below first.', 'hint'));
+        body.append(actions);
+        body.append(installableSection(data, catalogue));
         return root;
     }
-    for (const inst of instances) {
-        body.append(inputCard(inst, bots));
+
+    if (!instances.some(i => i.name === selectedEnvironment)) selectedEnvironment = instances[0].name;
+
+    const rows = () => instances.map(i => ({
+        key: i.name,
+        title: i.name,
+        sub: i.input + (bots.find(b => b.id === i.bot_id) ? ' · ' + (bots.find(b => b.id === i.bot_id).name) : ''),
+        on: i.enabled !== false,
+    }));
+
+    const shell = masterDetail({
+        placeholder: 'Search instances…',
+        rows,
+        selected: () => selectedEnvironment,
+        onSelect: (name) => { selectedEnvironment = name; shell.renderList(rows()); renderEnvDetail(); },
+        addLabel: '＋ Add instance',
+        onAdd: () => openAddInstance(data, catalogue, bots),
+    });
+    body.append(shell.layout);
+
+    function renderEnvDetail() {
+        const inst = instances.find(i => i.name === selectedEnvironment);
+        if (!inst) { shell.detail.replaceChildren(el('div', 'Select an instance on the left.', 'split-detail-empty')); return; }
+        shell.detail.replaceChildren(inputCard(inst, bots));
     }
+
+    shell.renderList(rows());
+    renderEnvDetail();
+
+    // What can be installed is only consulted when adding one, so it lives at
+    // the foot of the tab rather than between the list and the pane.
+    body.append(installableSection(data, catalogue));
     return root;
+}
+
+// Which instance the tab has selected.
+let selectedEnvironment = '';
+
+// openAddInstance is the creation flow, in a pane rather than inline: it is a
+// one-off conversation with its own settings form, and leaving it open in the
+// tab pushed the actual instances below the fold.
+function openAddInstance(data, catalogue, bots) {
+    openPane('Add an instance', (body, done) => {
+        body.append(el('p', 'An instance binds one installed environment to one bot. The same environment can feed several bots, so give each binding a name you will recognise.', 'muted'));
+
+        if (!catalogue.length) {
+            body.append(alertBox(el('div'), 'warn', 'Nothing installed yet', ['Install an environment from the list in the tab first.']));
+            return;
+        }
+        if (!bots.length) {
+            body.append(alertBox(el('div'), 'warn', 'No bots yet', ['Create a bot first; an instance has to belong to one.']));
+            return;
+        }
+
+        const nameIn = field(body, 'Instance name', '');
+        const envOptions = catalogue.map(i => ({
+            label: i.name + (i.version ? ' ' + i.version : '') + (i.healthy === false ? ' (broken)' : ''),
+            value: i.name,
+        }));
+        const botOptions = bots.map(b => ({ label: b.name + ' (' + b.alias + ')', value: b.id }));
+
+        const fields2 = el('div');
+        const settingsBox = el('div');
+        const envPick = dropdown(fields2, 'Environment', envOptions, envOptions[0].value, () => renderSettings());
+        const botPick = dropdown(fields2, 'Bot', botOptions, botOptions[0].value);
+        body.append(fields2);
+        body.append(settingsBox);
+        let fields = {};
+
+        // Settings are rendered from the environment's own descriptors, so one
+        // that adds a setting needs no change here.
+
+        function renderSettings() {
+            settingsBox.replaceChildren();
+            fields = {};
+            const info = catalogue.find(x => x.name === envPick.value);
+            if (!info) return;
+            settingsBox.append(el('div', 'Settings', 'detail-label'));
+            if (info.description) settingsBox.append(el('p', info.description, 'hint'));
+            for (const d of (info.settings || [])) {
+                fields[d.key] = newSettingField(settingsBox, d, undefined);
+            }
+        }
+        renderSettings();
+
+        const actions = el('div', null, 'actions');
+        btn(actions, 'Add instance', async () => {
+            if (!nameIn.value.trim()) throw new Error('Enter an instance name.');
+            const settings = {};
+            for (const [key, entry] of Object.entries(fields)) collectOne(settings, key, entry);
+            await send('/environments', 'POST', {
+                name: nameIn.value.trim(),
+                environment: envPick.value,
+                bot_id: botPick.value,
+                enabled: true,
+                settings,
+            });
+            selectedEnvironment = nameIn.value.trim();
+            say('Instance added');
+            done();
+            render();
+        }, 'btn-primary');
+        body.append(actions);
+    });
 }
 
 // newSettingField builds one control from a descriptor. Sensitive fields hold
@@ -1114,9 +1409,17 @@ function newSettingField(parent, d, current) {
         if (d.description) parent.append(el('p', d.description, 'hint'));
         return { input, descriptor: d };
     }
+    // An enum uses the same dropdown as the rest of the page; its handle exposes
+    // `value` so collectOne stays a single code path for every field type.
+    if (d.type === 'enum') {
+        const values = (d.values || []).map(v => ({ label: v, value: v }));
+        const picker = dropdown(parent, label, values, current || (values[0] || {}).value || '');
+        if (d.description) parent.append(el('p', d.description, 'hint'));
+        return { input: { get value() { return picker.value; } }, descriptor: d };
+    }
+
     let tag = 'input';
     if (d.type === 'string_list') tag = 'textarea';
-    else if (d.type === 'enum') tag = 'select';
 
     let value = '';
     if (d.type === 'string_list') value = Array.isArray(current) ? current.join('\n') : (current || '');
@@ -1128,12 +1431,6 @@ function newSettingField(parent, d, current) {
         input.type = 'checkbox';
         input.checked = !!current;
         input.parentElement.classList.add('checkbox');
-    }
-    // Options are added before the value is applied: assigning a select's value
-    // while it has no options leaves nothing selected.
-    if (d.type === 'enum') {
-        for (const v of (d.values || [])) input.append(new Option(v, v));
-        input.value = current || '';
     }
     if (d.type === 'string_list') input.placeholder = 'One value per line';
     if (d.type === 'path') input.placeholder = 'Absolute path on Sun’s host';
@@ -1157,43 +1454,70 @@ function collectOne(out, key, entry) {
 }
 
 function inputCard(inst, bots) {
-    const c = card();
+    const c = el('div');
     const path = '/environments/' + encodeURIComponent(inst.name);
-
-    const head = el('div', null, 'card-head');
-    head.append(el('h3', inst.name + ' → ' + inst.input));
-    head.append(badge(inst.enabled ? 'Enabled' : 'Disabled', inst.enabled ? 'ok' : 'danger'));
-    c.append(head);
     const bot = bots.find(b => b.id === inst.bot_id);
-    const meta = [
-        'Bot: ' + (bot ? bot.name + ' (' + bot.alias + ')' : 'another bot'),
-        'Created ' + since(inst.created_at),
-        inst.updated_at ? 'Updated ' + since(inst.updated_at) : '',
-    ].filter(Boolean).join(' · ');
-    c.append(el('p', meta, 'muted'));
 
-    const enabled = checkbox(c, 'Enabled', inst.enabled);
-    enabled.onchange = withBusy(enabled, async () => {
+    /* Header: name, the switch, and delete -------------------------------- */
+    const head = el('div', null, 'detail-header');
+    head.append(el('h2', inst.name));
+    const headActions = el('div', null, 'header-actions');
+    const toggle = el('label', null, 'ds-toggle');
+    toggle.title = inst.enabled ? 'Enabled — click to disable' : 'Disabled — click to enable';
+    const toggleIn = el('input');
+    toggleIn.type = 'checkbox';
+    toggleIn.checked = inst.enabled !== false;
+    toggle.append(toggleIn, el('span', null, 'ds-toggle-track'));
+    toggleIn.onchange = withBusy(toggleIn, async () => {
         try {
-            const res = await send(path, 'PUT', { revision: inst.revision, enabled: enabled.checked });
+            const res = await send(path, 'PUT', { revision: inst.revision, enabled: toggleIn.checked });
             inst.revision = res.revision !== undefined ? res.revision : inst.revision;
-            inst.enabled = enabled.checked;
-            say('Saved');
+            inst.enabled = toggleIn.checked;
+            say(toggleIn.checked ? 'Instance enabled' : 'Instance disabled');
         } catch (e) {
             say(e.message, true);
-            enabled.checked = !!inst.enabled;
+            toggleIn.checked = inst.enabled !== false;
         }
     });
+    headActions.append(toggle);
+    const del = el('button', '🗑', 'detail-delete');
+    del.type = 'button';
+    del.title = 'Delete this instance';
+    del.setAttribute('aria-label', 'Delete instance ' + inst.name);
+    del.onclick = withBusy(del, async () => {
+        if (!confirm('Delete instance ' + inst.name + '? Events already received and their tasks are kept.')) return;
+        await req(path, { method: 'DELETE' });
+        say('Instance deleted');
+        selectedEnvironment = '';
+        render();
+    });
+    headActions.append(del);
+    head.append(headActions);
+    c.append(head);
 
-    const settingsCard = el('div');
-    settingsCard.append(el('h4', 'Settings'));
+    /* Facts --------------------------------------------------------------- */
+    const facts = el('div', null, 'fact-grid');
+    for (const [label, value] of [
+        ['Environment', inst.input],
+        ['Bot', bot ? bot.name + ' (' + bot.alias + ')' : 'another bot'],
+        ['Created', since(inst.created_at) || 'Unknown'],
+    ]) {
+        const f = el('div', null, 'fact');
+        f.append(el('div', label, 'fact-label'), el('div', value, 'fact-value'));
+        facts.append(f);
+    }
+    c.append(facts);
+
+    /* Settings ------------------------------------------------------------ */
+    const settingsSec = el('div', null, 'detail-section');
+    settingsSec.append(el('div', 'Settings', 'detail-label'));
     const fields = {};
     for (const d of (inst.declared || [])) {
-        fields[d.key] = newSettingField(settingsCard, d, inst.settings ? inst.settings[d.key] : undefined);
+        fields[d.key] = newSettingField(settingsSec, d, inst.settings ? inst.settings[d.key] : undefined);
     }
-    if (!Object.keys(fields).length) settingsCard.append(el('p', 'This environment declares no settings.', 'muted'));
-    c.append(settingsCard);
-    btn(settingsCard, 'Save settings', async () => {
+    if (!Object.keys(fields).length) settingsSec.append(el('p', 'This environment declares no settings.', 'muted'));
+    const saveRow = el('div', null, 'actions');
+    btn(saveRow, 'Save settings', async () => {
         const settings = {};
         for (const [key, entry] of Object.entries(fields)) collectOne(settings, key, entry);
         const res = await send(path, 'PUT', { revision: inst.revision, settings });
@@ -1201,60 +1525,67 @@ function inputCard(inst, bots) {
         say('Settings saved');
         render();
     }, 'btn-primary');
+    settingsSec.append(saveRow);
+    c.append(settingsSec);
 
-    const actions = el('div', null, 'actions');
+    /* Conversations ------------------------------------------------------- */
+    c.append(conversationsSection(inst));
 
+    /* Deliveries ---------------------------------------------------------- */
+    c.append(deliveriesSection(inst));
+
+    /* Advanced: webhook and raw events ------------------------------------ */
+    const adv = el('details', null, 'detail-advanced');
+    adv.append(el('summary', 'Advanced'));
+    const advBody = el('div', null, 'detail-advanced-content');
     if (inst.webhook_capable) {
-        btn(actions, 'Show webhook URL', async () => {
+        const webhook = el('div', null, 'detail-section');
+        webhook.append(el('div', 'Webhook', 'detail-label'));
+        webhook.append(el('p', 'Post to this URL from the environment. The credential goes in an Authorization: Bearer header. It is derived, not stored.', 'hint'));
+        const box = el('div');
+        webhook.append(box);
+        btn(webhook, 'Show webhook URL', async () => {
             const t = await send(path + '/token', 'POST', {});
-            const show = card();
-            show.append(el('p', 'Post to this URL. The credential goes in an Authorization: Bearer header. It is derived, not stored, and shown only here.'));
+            box.replaceChildren();
+            const show = el('div', null, 'issue-block');
             const url = field(show, 'URL', location.origin + t.path);
             url.readOnly = true;
             const cred = field(show, 'Credential', t.token);
             cred.readOnly = true;
             btn(show, 'Dismiss', () => show.remove(), 'btn-secondary');
-            c.append(show);
+            box.append(show);
         }, 'btn-secondary');
+        advBody.append(webhook);
     }
 
-    btn(actions, 'Recent events', async () => {
-        const d = await req(path + '/events');
-        const wrap = card();
-        wrap.append(el('h4', 'Recent events'));
-        if (!(d.events || []).length) {
-            wrap.append(el('p', 'Nothing received yet.', 'muted'));
-        } else {
-            const table = el('table');
-            const thead = el('thead');
-            const hr = el('tr');
-            for (const h of ['Kind', 'Event', 'Received', 'Rejected']) hr.append(el('th', h));
-            thead.append(hr);
-            const tbody = el('tbody');
-            for (const e of d.events) {
-                const tr = el('tr');
-                tr.append(el('td', e.kind || 'event'));
-                tr.append(el('td', e.event_id, 'mono'));
-                tr.append(el('td', since(e.received_at) || e.received_at || '—'));
-                tr.append(el('td', e.rejected_reason || '—'));
-                tbody.append(tr);
-            }
-            table.append(thead, tbody);
-            wrap.append(table);
+    const events = el('div', null, 'detail-section');
+    events.append(el('div', 'Recent events', 'detail-label'));
+    events.append(el('p', 'What arrived from this environment, and whether Sun accepted it.', 'hint'));
+    const eventsBox = el('div');
+    eventsBox.append(el('p', 'Loading…', 'muted'));
+    events.append(eventsBox);
+    once(eventsBox, req(path + '/events'), (d) => {
+        if (!(d.events || []).length) return el('p', 'Nothing received yet.', 'muted');
+        const table = el('table');
+        const thead = el('thead');
+        const hr = el('tr');
+        for (const h of ['Kind', 'Event', 'Received', 'Rejected']) hr.append(el('th', h));
+        thead.append(hr);
+        const tbody = el('tbody');
+        for (const e of d.events) {
+            const tr = el('tr');
+            tr.append(el('td', e.kind || 'event'));
+            tr.append(el('td', e.event_id, 'mono'));
+            tr.append(el('td', since(e.received_at) || e.received_at || '—'));
+            tr.append(el('td', e.rejected_reason || '—'));
+            tbody.append(tr);
         }
-        c.append(wrap);
-    }, 'btn-secondary');
-
-    btn(actions, 'Delete instance', async () => {
-        if (!confirm('Delete instance ' + inst.name + '? Events already received and their tasks are kept.')) return;
-        await req(path, { method: 'DELETE' });
-        say('Instance deleted');
-        render();
-    }, 'btn-danger');
-    c.append(actions);
-
-    c.append(conversationsSection(inst));
-    c.append(deliveriesSection(inst));
+        table.append(thead, tbody);
+        return table;
+    });
+    advBody.append(events);
+    adv.append(advBody);
+    c.append(adv);
 
     return c;
 }
@@ -1384,20 +1715,33 @@ function deliveriesSection(inst) {
 // installableSection renders the official catalogue. Sun fetches it itself, so
 // this shows whatever Sun reports rather than asking the browser for a URL.
 function installableSection(data, catalogue) {
-    const box = card();
-    box.append(el('h3', 'Available to install'));
-    box.append(el('p', 'The official environments, fetched by Sun. Installing reads the release itself, so no address is supplied here.', 'muted'));
+    // A disclosure: the catalogue is reference material consulted when adding an
+    // environment, not something to keep on screen beside the instances.
+    const box = el('details', null, 'catalog-disclosure');
+    const summary = el('summary');
+    summary.append(el('span', 'Available to install'));
+    const list = data.official || [];
+    if (list.length) {
+        const installed = list.filter(o => catalogue.some(c => c.name === o.name)).length;
+        summary.append(el('span', installed + ' of ' + list.length + ' installed', 'catalog-count'));
+    }
+    box.append(summary);
+
+    const inner = el('div', null, 'catalog-body');
+    box.append(inner);
+    inner.append(el('p', 'The official environments, fetched by Sun. Installing reads the release itself, so no address is supplied here.', 'hint'));
 
     if (data.official_error) {
-        box.append(alertBox(el('div'), 'danger', 'Could not read the official list', [data.official_error]));
-        btn(box, 'Try again', async () => { say('Retrying…'); render(); }, 'btn-secondary');
+        inner.append(alertBox(el('div'), 'danger', 'Could not read the official list', [data.official_error]));
+        btn(inner, 'Try again', async () => { say('Retrying…'); render(); }, 'btn-secondary');
         return box;
     }
-    if (!data.enabled) return box;
-
-    const list = data.official || [];
+    if (!data.enabled) {
+        inner.append(el('p', 'Environments are turned off, so nothing can be installed.', 'muted'));
+        return box;
+    }
     if (!list.length) {
-        box.append(el('p', 'No official environments are listed yet.', 'muted'));
+        inner.append(el('p', 'No official environments are listed yet.', 'muted'));
         return box;
     }
 
@@ -1405,7 +1749,9 @@ function installableSection(data, catalogue) {
         const installed = catalogue.find(i => i.name === item.name);
         const row = el('div', null, 'row');
         const text = el('div', null, 'grow');
-        text.append(el('div', item.name + (installed ? ' — installed ' + (installed.version || item.installed_version || '') : ' — version ' + (item.version || ''))));
+        text.append(el('div', item.name + (installed
+            ? ' — installed ' + (installed.version || item.installed_version || '')
+            : ' — version ' + (item.version || ''))));
         const hints = [item.description || (installed ? 'Installed and ready to configure.' : 'Not installed.')];
         if (installed && installed.healthy === false) hints.push('This environment is broken: ' + (installed.error || 'the adapter failed to load.'));
         if (installed && installed.capabilities && installed.capabilities.length) hints.push('Supports: ' + installed.capabilities.join(', '));
@@ -1414,16 +1760,12 @@ function installableSection(data, catalogue) {
 
         const acts = el('div', null, 'row-actions');
         if (installed) {
-            btn(acts, 'Configure below', () => {
-                const anchor = document.getElementById('add-instance');
-                if (anchor) anchor.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            });
             btn(acts, 'Reinstall', () => installOne(item.name));
         } else {
             btn(acts, 'Install', () => installOne(item.name), 'btn-primary');
         }
         row.append(acts);
-        box.append(row);
+        inner.append(row);
     }
     return box;
 }
@@ -1445,7 +1787,18 @@ async function tabMemory() {
     body.append(el('p', 'Shared memory is one store all bots can read. A bot’s own scope is private to it. Both are plain documents you can edit here.', 'muted'));
 
     const bots = await req('/bots');
-    const scopeSel = select(body, 'Scope', [{ label: 'Shared', value: 'shared' }].concat(bots.map(b => ({ label: 'Bot: ' + b.name, value: b.id }))), memoryState.scope || 'shared');
+    let scopeSel;
+    scopeSel = dropdown(body, 'Scope', [{ label: 'Shared', value: 'shared' }].concat(bots.map(b => ({ label: 'Bot: ' + b.name, value: b.id }))), memoryState.scope || 'shared', (value) => {
+        memoryState.scope = value;
+        memoryState.path = '';
+        memoryState.revision = '';
+        memoryState.content = '';
+        memoryState.dirty = false;
+        pathIn.value = '';
+        contentIn.value = '';
+        revision = '';
+        loadList().catch(e => say(e.message, true));
+    });
 
     const filesCard = card();
     filesCard.append(el('h4', 'Documents'));
@@ -1511,18 +1864,6 @@ async function tabMemory() {
             list.append(row);
         }
     }
-
-    scopeSel.onchange = () => {
-        memoryState.scope = scopeSel.value;
-        memoryState.path = '';
-        memoryState.revision = '';
-        memoryState.content = '';
-        memoryState.dirty = false;
-        pathIn.value = '';
-        contentIn.value = '';
-        revision = '';
-        loadList().catch(e => say(e.message, true));
-    };
 
     const actions = el('div', null, 'actions');
     btn(actions, 'Load', load, 'btn-secondary');
