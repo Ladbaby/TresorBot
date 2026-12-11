@@ -1,0 +1,856 @@
+/* TresorBot owner dashboard.
+ *
+ * Deliberately built on the same design system as Tresor's own UI so the two
+ * read as one product: the colour ramp, the 230px sidebar, the green primary
+ * button and the uppercase micro-labels all come from there. Depth comes from
+ * three background steps and 1px borders rather than shadows.
+ *
+ * Dark is the default; light is the override below. Both are complete colour
+ * sets, and the select arrow is a per-theme data URI so it flips too.
+ */
+
+:root {
+    /* Dark theme (default) */
+    --bg-primary: #0d1117;
+    --bg-secondary: #161b22;
+    --bg-tertiary: #21262d;
+    --bg-hover: #1c2128;
+    --border-color: #30363d;
+    --text-primary: #c9d1d9;
+    --text-secondary: #8b949e;
+    --text-heading: #f0f6fc;
+    --text-muted: #484f58;
+    --accent: #1f6feb;
+    --accent-hover: #388bfd;
+    --accent-bg: rgba(31, 111, 235, 0.15);
+    --success-bg: #1b4123;
+    --success-text: #3fb950;
+    --danger: #da3633;
+    --danger-hover: #f85149;
+    --danger-bg: #41211b;
+    --warn-bg: #3d2c14;
+    --warn-text: #d29922;
+    --green-code: #7ee787;
+    --input-bg: #0d1117;
+    --modal-overlay: rgba(0, 0, 0, 0.6);
+    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%238b949e' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
+    --sidebar-width: 230px;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', 'Courier New', monospace;
+}
+
+[data-theme="light"] {
+    --bg-primary: #ffffff;
+    --bg-secondary: #f6f8fa;
+    --bg-tertiary: #eaeef2;
+    --bg-hover: #f3f4f6;
+    --border-color: #d0d7de;
+    --text-primary: #1f2328;
+    --text-secondary: #656d76;
+    --text-heading: #1f2328;
+    --text-muted: #afb8c1;
+    --accent: #0969da;
+    --accent-hover: #0550ae;
+    --accent-bg: rgba(9, 105, 218, 0.1);
+    --success-bg: #acf3bd;
+    --success-text: #055d40;
+    --danger: #cf222e;
+    --danger-hover: #a40e26;
+    --danger-bg: #ffebe9;
+    --warn-bg: #fff8c5;
+    --warn-text: #7d4e00;
+    --green-code: #1a7f37;
+    --input-bg: #ffffff;
+    --modal-overlay: rgba(0, 0, 0, 0.3);
+    --select-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath fill='%23656d76' d='M6 8L1 3h10z'/%3E%3C/svg%3E");
+}
+
+* { margin: 0; padding: 0; box-sizing: border-box; }
+
+/* Several layout rules set `display`, which would otherwise override the
+   `hidden` attribute and leave the login card on screen behind the dashboard. */
+[hidden] { display: none !important; }
+
+body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    line-height: 1.6;
+    min-height: 100vh;
+}
+
+/* ============================================================
+   Layout
+   ============================================================ */
+
+.app-layout { display: flex; min-height: 100vh; }
+
+.sidebar {
+    width: var(--sidebar-width);
+    background: var(--bg-secondary);
+    border-right: 1px solid var(--border-color);
+    display: flex;
+    flex-direction: column;
+    padding: 1.25rem 0;
+    position: fixed;
+    top: 0; left: 0; bottom: 0;
+    overflow-y: auto;
+    z-index: 100;
+    transition: transform 0.2s ease;
+}
+
+.sidebar-brand {
+    padding: 0 1.25rem;
+    font-size: 1.2rem;
+    font-weight: 700;
+    color: var(--text-heading);
+    margin-bottom: 1.5rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+.sidebar-brand .brand-mark {
+    width: 28px; height: 28px;
+    border-radius: 7px;
+    background: var(--accent);
+    color: #fff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.95rem;
+    flex-shrink: 0;
+}
+
+.sidebar-nav { flex: 1; display: flex; flex-direction: column; gap: 0.2rem; padding: 0 0.75rem; }
+
+.tab {
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    padding: 0.6rem 1rem;
+    cursor: pointer;
+    font-size: 0.9rem;
+    border-radius: 8px;
+    text-align: left;
+    transition: all 0.15s;
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    font-family: inherit;
+}
+
+.tab:hover { background: var(--bg-tertiary); color: var(--text-primary); }
+.tab.active { background: var(--accent); color: #fff; font-weight: 500; }
+.tab .tab-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* The attention count. On the active (accent-filled) tab it needs its own
+   contrast, so it inverts rather than staying danger-red on blue. */
+.nav-count {
+    background: var(--danger);
+    color: #fff;
+    border-radius: 999px;
+    padding: 0.05rem 0.42rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+    line-height: 1.5;
+}
+.tab.active .nav-count { background: rgba(255, 255, 255, 0.25); }
+.nav-count:empty { display: none; }
+
+.sidebar-footer {
+    padding: 0.75rem;
+    border-top: 1px solid var(--border-color);
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+}
+
+.sidebar-button {
+    background: var(--bg-tertiary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 0.5rem 0.75rem;
+    cursor: pointer;
+    font-size: 0.85rem;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    transition: all 0.15s;
+    color: var(--text-primary);
+    font-family: inherit;
+}
+.sidebar-button:hover { background: var(--border-color); }
+
+/* The live indicator is a dot plus a word: a colour alone would be unreadable
+   for anyone who cannot distinguish it. */
+.live-status {
+    display: flex; align-items: center; gap: 0.45rem;
+    padding: 0 0.25rem 0.35rem;
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+}
+.live-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--text-muted);
+    flex-shrink: 0;
+    transition: background 0.2s;
+}
+.live-dot.on { background: var(--success-text); }
+.live-dot.off { background: var(--warn-text); }
+
+.theme-icon-light { display: none; }
+[data-theme="light"] .theme-icon-light { display: inline; }
+[data-theme="light"] .theme-icon-dark { display: none; }
+
+.main-wrapper {
+    margin-left: var(--sidebar-width);
+    flex: 1;
+    min-width: 0;
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+}
+
+main { width: 100%; max-width: 960px; padding: 2rem 2.5rem 3rem; }
+
+.tab-content { display: none; }
+.tab-content.active { display: block; }
+
+/* ============================================================
+   Headings & micro-labels
+   ============================================================ */
+
+h2 {
+    font-size: 1.25rem;
+    font-weight: 600;
+    color: var(--text-heading);
+}
+
+h3 {
+    font-size: 1.05rem;
+    font-weight: 600;
+    color: var(--text-heading);
+}
+
+h4 {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin: 1.25rem 0 0.6rem;
+}
+h4:first-child { margin-top: 0; }
+
+.header-actions {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    margin-bottom: 1.25rem;
+}
+
+.muted { color: var(--text-secondary); font-size: 0.85rem; }
+.mono { font-family: var(--mono); font-size: 0.8rem; word-break: break-all; }
+.hint { color: var(--text-muted); font-size: 0.78rem; }
+.eyebrow {
+    font-size: 0.7rem; font-weight: 600; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--text-secondary);
+}
+
+/* ============================================================
+   Buttons
+   ============================================================ */
+
+button { font-family: inherit; }
+
+.btn-primary {
+    background: #238636;
+    color: #fff;
+    border: 1px solid rgba(240, 246, 252, 0.1);
+    padding: 0.5rem 1rem;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.85rem;
+    transition: background 0.15s;
+}
+.btn-primary:hover { background: #2ea043; }
+
+.btn-secondary {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    padding: 0.5rem 1rem;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.85rem;
+    transition: background 0.15s;
+}
+.btn-secondary:hover { background: var(--border-color); }
+
+.btn-small {
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+    padding: 0.3rem 0.7rem;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.8rem;
+    transition: background 0.15s;
+}
+.btn-small:hover { background: var(--border-color); }
+
+.btn-danger {
+    background: var(--danger);
+    color: #fff;
+    border: 1px solid rgba(240, 246, 252, 0.1);
+    padding: 0.3rem 0.7rem;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: 0.8rem;
+}
+.btn-danger:hover { background: var(--danger-hover); }
+
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button[disabled] { opacity: 0.55; cursor: not-allowed; }
+
+/* ============================================================
+   Surfaces
+   ============================================================ */
+
+.card {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    padding: 1.1rem 1.15rem;
+    margin-bottom: 1rem;
+}
+
+.card > h3 { margin-bottom: 0.35rem; }
+.card-head { display: flex; align-items: baseline; gap: 0.6rem; flex-wrap: wrap; }
+.card-head h3 { flex: 1 1 auto; min-width: 0; }
+
+.section { margin-bottom: 1.75rem; }
+.empty {
+    text-align: center;
+    padding: 2.5rem 1.5rem;
+    color: var(--text-secondary);
+}
+.empty .empty-icon { font-size: 2.25rem; margin-bottom: 0.6rem; }
+.empty p { font-size: 0.92rem; }
+.empty .empty-hint { font-size: 0.8rem; color: var(--text-muted); margin-top: 0.2rem; }
+
+/* ============================================================
+   Forms
+   ============================================================ */
+
+label { display: block; margin-bottom: 0.9rem; font-size: 0.85rem; color: var(--text-secondary); }
+
+input[type="text"], input[type="url"], input[type="password"], input[type="number"],
+input:not([type]), select, textarea {
+    width: 100%;
+    margin-top: 0.3rem;
+    padding: 0.5rem 0.75rem;
+    background-color: var(--input-bg);
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-primary);
+    font-size: 0.9rem;
+    font-family: inherit;
+}
+
+input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+
+textarea { min-height: 6rem; resize: vertical; }
+textarea.code { font-family: var(--mono); font-size: 0.8rem; }
+
+select {
+    appearance: none;
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    background-image: var(--select-arrow);
+    background-repeat: no-repeat;
+    background-position: right 0.75rem center;
+    background-size: 12px;
+    padding-right: 2rem;
+}
+
+label.checkbox {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--text-primary);
+    font-size: 0.9rem;
+    margin-bottom: 0.6rem;
+}
+label.checkbox input { width: auto; margin: 0; accent-color: var(--accent); }
+
+.field-row { display: flex; gap: 0.5rem; align-items: flex-start; }
+.field-row > label { flex: 1; min-width: 0; }
+.field-row > button { margin-top: 1.55rem; flex-shrink: 0; }
+
+.actions { display: flex; gap: 0.5rem; flex-wrap: wrap; margin-top: 0.9rem; }
+
+/* A secret you cannot read is a secret you cannot check, so reveal is on demand
+   and never remembered between renders. */
+.secret { display: flex; gap: 0.4rem; margin-top: 0.3rem; }
+.secret input { flex: 1; margin-top: 0 !important; }
+.secret .reveal { flex-shrink: 0; white-space: nowrap; }
+
+/* ============================================================
+   Badges
+   ============================================================ */
+
+.badge {
+    display: inline-block;
+    padding: 0.15rem 0.5rem;
+    border-radius: 12px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    border: 1px solid var(--border-color);
+}
+.badge-ok { background: var(--success-bg); color: var(--success-text); border-color: transparent; }
+.badge-warn { background: var(--warn-bg); color: var(--warn-text); border-color: transparent; }
+.badge-danger { background: var(--danger-bg); color: var(--danger-hover); border-color: transparent; }
+
+/* ============================================================
+   Lists inside cards
+   ============================================================ */
+
+.rows { display: flex; flex-direction: column; gap: 0.35rem; }
+.row {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    padding: 0.5rem 0.65rem;
+    border-radius: 7px;
+    background: var(--bg-primary);
+    border: 1px solid var(--border-color);
+    font-size: 0.86rem;
+}
+.row .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .row-actions { display: flex; gap: 0.4rem; flex-shrink: 0; }
+
+.clickable { cursor: pointer; transition: background-color 0.1s; }
+.clickable:hover { background: var(--bg-hover); }
+
+/* ============================================================
+   Task list & detail
+   ============================================================ */
+
+.task-row { align-items: flex-start; }
+.task-row .task-main { flex: 1; min-width: 0; }
+.task-row .task-title { font-weight: 500; color: var(--text-heading); }
+.task-row .task-meta { font-size: 0.75rem; color: var(--text-secondary); margin-top: 0.1rem; }
+.task-row .task-summary {
+    font-size: 0.85rem; color: var(--text-primary);
+    margin-top: 0.25rem; overflow-wrap: anywhere;
+}
+
+.pane {
+    position: fixed;
+    inset: 0;
+    background: var(--modal-overlay);
+    display: flex;
+    justify-content: flex-end;
+    z-index: 200;
+}
+.pane[hidden] { display: none; }
+.pane-body {
+    background: var(--bg-primary);
+    width: min(720px, 100%);
+    height: 100%;
+    overflow-y: auto;
+    border-left: 1px solid var(--border-color);
+    padding: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+}
+.pane-head { display: flex; align-items: center; gap: 0.75rem; }
+.pane-head h2 { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+pre.payload {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 0.75rem;
+    font-family: var(--mono);
+    font-size: 0.78rem;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 22rem;
+    overflow: auto;
+}
+
+.timeline { display: flex; flex-direction: column; gap: 0.3rem; }
+.timeline .event {
+    display: flex; gap: 0.6rem; align-items: baseline;
+    font-size: 0.8rem;
+    padding: 0.3rem 0.5rem;
+    border-left: 2px solid var(--border-color);
+}
+.timeline .event .kind { font-weight: 600; color: var(--text-heading); min-width: 6rem; }
+
+/* ============================================================
+   Tables
+   ============================================================ */
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    overflow: hidden;
+    font-size: 0.85rem;
+}
+th {
+    text-align: left;
+    padding: 0.55rem 0.8rem;
+    background: var(--bg-tertiary);
+    border-bottom: 1px solid var(--border-color);
+    font-weight: 600;
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+}
+td { padding: 0.55rem 0.8rem; border-bottom: 1px solid var(--bg-tertiary); }
+tr:last-child td { border-bottom: none; }
+
+/* ============================================================
+   Notices
+   ============================================================ */
+
+.notice {
+    border-radius: 8px;
+    padding: 0.75rem 1rem;
+    font-size: 0.87rem;
+    border: 1px solid var(--border-color);
+    background: var(--bg-secondary);
+    margin-bottom: 1rem;
+}
+.notice-warn { background: var(--warn-bg); color: var(--warn-text); border-color: transparent; }
+.notice-danger { background: var(--danger-bg); color: var(--danger-hover); border-color: transparent; }
+.notice strong { display: block; margin-bottom: 0.15rem; }
+
+/* ============================================================
+   Login
+   ============================================================ */
+
+.login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 1.5rem; }
+.login-card {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
+    padding: 1.75rem;
+    width: min(380px, 100%);
+}
+.login-card h1 { font-size: 1.15rem; color: var(--text-heading); margin-bottom: 0.25rem; }
+.login-card p { font-size: 0.85rem; color: var(--text-secondary); margin-bottom: 1.25rem; }
+.login-card .btn-primary { width: 100%; margin-top: 0.5rem; }
+
+/* ============================================================
+   Master-detail layout
+   ============================================================
+
+   Used by Bots, the same shape as the Providers tab in Tresor: a searchable
+   list on the left, one detail pane on the right. The list is where you switch
+   between things; the pane is where you work on the one you picked. */
+
+.split-layout {
+    display: grid;
+    grid-template-columns: 260px 1fr;
+    gap: 1rem;
+    height: calc(100vh - 180px);
+    min-height: 480px;
+    margin-top: 0.5rem;
+}
+
+.split-sidebar {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    background: var(--bg-secondary);
+    overflow: hidden;
+    min-height: 0;
+}
+
+.split-search { border-bottom: 1px solid var(--border-color); flex-shrink: 0; }
+.split-search input {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    padding: 0.7rem 0.85rem;
+    font-size: 0.875rem;
+    outline: none;
+    box-sizing: border-box;
+    margin: 0;
+    border-radius: 0;
+}
+.split-search input::placeholder { color: var(--text-secondary); }
+.split-search input:focus { background: var(--bg-tertiary); }
+
+.split-list {
+    list-style: none;
+    margin: 0;
+    padding: 0.35rem;
+    overflow-y: auto;
+    flex: 1;
+    min-height: 0;
+}
+.split-list li {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+    padding: 0.55rem 0.7rem;
+    border-radius: 7px;
+    cursor: pointer;
+    color: var(--text-primary);
+    font-size: 0.875rem;
+    margin-bottom: 2px;
+    transition: background-color 0.1s;
+}
+.split-list li:hover { background: var(--bg-hover); }
+.split-list li.selected { background: var(--accent); color: #fff; }
+.split-list li.selected .split-sub { color: rgba(255, 255, 255, 0.8); }
+.split-list li.selected .ds-on-pill {
+    background: rgba(255, 255, 255, 0.2);
+    color: #fff;
+    border-color: rgba(255, 255, 255, 0.5);
+}
+.split-list .split-main { flex: 1; min-width: 0; }
+.split-list .split-name {
+    font-weight: 500;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.split-list .split-sub {
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.split-list .split-empty {
+    cursor: default;
+    color: var(--text-secondary);
+    justify-content: center;
+    padding: 1rem 0.5rem;
+    font-size: 0.8rem;
+}
+
+/* The ON/OFF pill from Tresor's provider list, same proportions. */
+.ds-on-pill {
+    flex-shrink: 0;
+    font-size: 0.65rem;
+    padding: 0.12rem 0.5rem;
+    border-radius: 999px;
+    background: transparent;
+    border: 1px solid var(--success-text);
+    color: var(--success-text);
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+.ds-on-pill.off {
+    border-color: var(--text-secondary);
+    color: var(--text-secondary);
+    opacity: 0.75;
+}
+
+.btn-add-sidebar {
+    margin: 0.5rem;
+    margin-top: 0;
+    padding: 0.55rem;
+    border: 1px dashed var(--border-color);
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 0.875rem;
+    transition: all 0.1s;
+    flex-shrink: 0;
+    font-family: inherit;
+}
+.btn-add-sidebar:hover { background: var(--bg-hover); color: var(--text-primary); border-color: var(--accent); }
+
+.split-detail {
+    border: 1px solid var(--border-color);
+    border-radius: 10px;
+    background: var(--bg-secondary);
+    overflow-y: auto;
+    padding: 1.5rem 1.75rem;
+    min-height: 0;
+}
+.split-detail-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+    color: var(--text-secondary);
+    font-size: 0.9rem;
+    padding: 4rem 1rem;
+    text-align: center;
+}
+
+.detail-header {
+    display: flex;
+    align-items: center;
+    gap: 0.85rem;
+    margin-bottom: 1.25rem;
+    padding-bottom: 1rem;
+    border-bottom: 1px solid var(--border-color);
+}
+.detail-header h2 { margin: 0; font-size: 1.4rem; color: var(--text-heading); }
+.detail-header .header-actions { margin-left: auto; display: flex; gap: 0.5rem; align-items: center; }
+
+/* The name is an editable heading, not a form field: it reads as a title until
+   hovered, because renaming is occasional. */
+.split-detail .detail-edit-name {
+    flex: 1;
+    min-width: 0;
+    width: auto;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-heading);
+    font-size: 1.4rem;
+    font-weight: 600;
+    padding: 0.35rem 0.5rem;
+    margin: 0;
+    border-radius: 6px;
+    font-family: inherit;
+    box-sizing: border-box;
+}
+.split-detail .detail-edit-name:hover { border-color: var(--border-color); background: var(--bg-tertiary); }
+.split-detail .detail-edit-name:focus { outline: none; border-color: var(--accent); background: var(--bg-tertiary); }
+.split-detail .detail-edit-name::placeholder { color: var(--text-secondary); font-style: italic; }
+
+.detail-section { margin-bottom: 1.5rem; }
+.detail-section > .detail-label {
+    display: block;
+    font-size: 0.7rem;
+    color: var(--text-secondary);
+    margin-bottom: 0.4rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    font-weight: 600;
+}
+
+.ds-toggle { position: relative; display: inline-block; width: 44px; height: 24px; cursor: pointer; flex-shrink: 0; }
+.ds-toggle input { position: absolute; opacity: 0; width: 0; height: 0; }
+.ds-toggle-track {
+    position: absolute; inset: 0;
+    border-radius: 999px;
+    background: var(--border-color);
+    transition: background 0.15s;
+}
+.ds-toggle-track::after {
+    content: "";
+    position: absolute;
+    top: 2px; left: 2px;
+    width: 20px; height: 20px;
+    border-radius: 50%;
+    background: #fff;
+    transition: transform 0.15s;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+}
+.ds-toggle input:checked + .ds-toggle-track { background: var(--success-text); }
+.ds-toggle input:checked + .ds-toggle-track::after { transform: translateX(20px); }
+
+.detail-delete {
+    background: transparent;
+    border: 1px solid var(--border-color);
+    border-radius: 6px;
+    color: var(--text-secondary);
+    padding: 0.35rem 0.6rem;
+    cursor: pointer;
+    font-size: 0.9rem;
+    line-height: 1;
+    font-family: inherit;
+}
+.detail-delete:hover { color: var(--danger-hover); border-color: var(--danger); background: var(--danger-bg); }
+
+/* A read-only fact in the pane: label above, value below, no input chrome. */
+.fact-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); gap: 0.6rem; margin-bottom: 1.25rem; }
+.fact { background: var(--bg-primary); border: 1px solid var(--border-color); border-radius: 8px; padding: 0.6rem 0.75rem; }
+.fact .fact-label {
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+    font-weight: 600;
+}
+.fact .fact-value { font-size: 0.88rem; color: var(--text-heading); margin-top: 0.15rem; overflow-wrap: anywhere; }
+
+@media (max-width: 900px) {
+    .split-layout {
+        grid-template-columns: 1fr;
+        grid-template-rows: minmax(180px, 240px) 1fr;
+        height: auto;
+    }
+    .split-sidebar { max-height: 240px; }
+    .split-detail { min-height: 60vh; }
+}
+
+/* ============================================================
+   Status line
+   ============================================================ */
+
+#status {
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+    transition: all 0.15s;
+}
+#status:not(:empty) {
+    padding: 0.55rem 0.85rem;
+    margin-bottom: 1rem;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+}
+#status.error { color: var(--danger-hover); border-color: var(--danger); }
+
+/* ============================================================
+   Small screens
+   ============================================================ */
+
+.menu-toggle {
+    display: none;
+    position: fixed;
+    top: 0.7rem;
+    left: 0.7rem;
+    z-index: 150;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    color: var(--text-primary);
+    border-radius: 8px;
+    padding: 0.4rem 0.6rem;
+    cursor: pointer;
+    font-size: 1rem;
+    line-height: 1;
+}
+
+@media (max-width: 760px) {
+    .menu-toggle { display: block; }
+    .sidebar { transform: translateX(-100%); }
+    .sidebar.open { transform: translateX(0); box-shadow: 0 0 24px rgba(0, 0, 0, 0.4); }
+    .main-wrapper { margin-left: 0; }
+    main { padding: 3.5rem 1rem 2.5rem; }
+    .header-actions { flex-direction: column; align-items: flex-start; }
+    .pane-body { width: 100%; }
+}

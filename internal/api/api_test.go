@@ -133,3 +133,43 @@ func TestSettingsStreamingOptionsRoundTrip(t *testing.T) {
 		t.Fatal("unknown field accepted", rec.Code)
 	}
 }
+
+// The dashboard is served from a fixed list of embedded files. A file that is
+// written but not embedded, or a path that escapes the list, is a broken page
+// that no other test would notice.
+func TestDashboardAssetsAreServed(t *testing.T) {
+	s, e := store.Open(filepath.Join(t.TempDir(), "tasks.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	h := New(s, nil, Options{BindAddr: "127.0.0.1:11520"})
+
+	for _, tc := range []struct{ path, wantType, want string }{
+		{"/", "text/html; charset=utf-8", "TresorBot"},
+		{"/style.css", "text/css; charset=utf-8", "--bg-primary"},
+		{"/app.js", "text/javascript; charset=utf-8", "/api"},
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:11520"+tc.path, nil))
+		if rec.Code != 200 {
+			t.Fatalf("%s: %d", tc.path, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != tc.wantType {
+			t.Fatalf("%s: content type %q", tc.path, ct)
+		}
+		if !bytes.Contains(rec.Body.Bytes(), []byte(tc.want)) {
+			t.Fatalf("%s: body does not contain %q", tc.path, tc.want)
+		}
+	}
+
+	// Only the page and its two assets exist. A directory listing or an
+	// unexpected file would mean the embed grew a surface nobody reviewed.
+	for _, path := range []string{"/web/", "/web/index.html", "/..%2fapi/ui.go", "/nope.js"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:11520"+path, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("%s: expected 404, got %d", path, rec.Code)
+		}
+	}
+}
