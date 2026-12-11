@@ -1,3 +1,4 @@
+.pi/*
 # Local configuration (may contain credentials)
 /config.yaml
 /config.*.yaml
