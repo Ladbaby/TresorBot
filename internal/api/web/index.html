@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>TresorBot</title>
+<link rel="icon" href="/favicon.png" type="image/png">
+<link rel="apple-touch-icon" href="/logo.png">
 <link rel="stylesheet" href="/style.css">
 <script>
 // Applied before first paint so a light-theme owner never sees a dark flash.
@@ -21,6 +23,7 @@
 <!-- Login is the whole page until it succeeds; nothing else is rendered behind it. -->
 <div id="login-view" class="login-wrap" hidden>
     <form class="login-card" id="login-form">
+        <img class="login-logo" src="/logo.png" alt="" width="64" height="64">
         <h1>TresorBot</h1>
         <p>Sign in to manage bots, Earths and inputs.</p>
         <label>Password
@@ -36,7 +39,7 @@
 
     <aside class="sidebar" id="sidebar">
         <div class="sidebar-brand">
-            <span class="brand-mark" aria-hidden="true">◆</span>
+            <img class="brand-mark" src="/logo.png" alt="" width="28" height="28">
             <span>TresorBot</span>
         </div>
 

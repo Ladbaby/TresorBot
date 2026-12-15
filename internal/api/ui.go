@@ -8,11 +8,12 @@ import (
 	"path"
 )
 
-// The dashboard is three files with no build step: the shell, one stylesheet
-// and one script. They are embedded so the binary stays self-contained and the
-// page cannot drift from the handlers it talks to.
+// The dashboard is a shell, one stylesheet, one script and two images: a brand
+// mark for the sidebar and login card, and a tab icon. They are embedded so the
+// binary stays self-contained and the page cannot drift from the handlers it
+// talks to.
 //
-//go:embed web/index.html web/style.css web/app.js
+//go:embed web/index.html web/style.css web/app.js web/logo.png web/favicon.png
 var uiFS embed.FS
 
 // ui serves the embedded dashboard.

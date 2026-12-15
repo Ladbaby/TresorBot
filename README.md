@@ -1,6 +1,11 @@
+<div align="center">
+
 # TresorBot
 
-> Project status: Not ready for everyday usage yet.
+
+<img src="internal/api/web/logo.png" alt="TresorBot: a smiling alpaca mascot wearing a blue scarf" width="240">
+
+</div>
 
 Open source Grok Bot/OpenAI dots/Meta Muse alternative.
 Connect all your existing agents running on any machine together, instead of inventing yet another agent.
@@ -8,6 +13,8 @@ Define fleet of bots each with dedicated memory, that mimic you to implement the
 
 - **Sun** keeps your bots, tasks and Markdown memory, and provides the web dashboard.
 - **Earth** runs bots on a machine with Pi installed. Run Earth on each machine you want to use.
+
+> Project status: Not ready for everyday usage yet.
 
 ## Start
 

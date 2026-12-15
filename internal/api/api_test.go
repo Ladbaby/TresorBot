@@ -149,6 +149,8 @@ func TestDashboardAssetsAreServed(t *testing.T) {
 		{"/", "text/html; charset=utf-8", "TresorBot"},
 		{"/style.css", "text/css; charset=utf-8", "--bg-primary"},
 		{"/app.js", "text/javascript; charset=utf-8", "/api"},
+		{"/logo.png", "image/png", ""},
+		{"/favicon.png", "image/png", ""},
 	} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest("GET", "http://127.0.0.1:11520"+tc.path, nil))
@@ -158,12 +160,12 @@ func TestDashboardAssetsAreServed(t *testing.T) {
 		if ct := rec.Header().Get("Content-Type"); ct != tc.wantType {
 			t.Fatalf("%s: content type %q", tc.path, ct)
 		}
-		if !bytes.Contains(rec.Body.Bytes(), []byte(tc.want)) {
+		if tc.want != "" && !bytes.Contains(rec.Body.Bytes(), []byte(tc.want)) {
 			t.Fatalf("%s: body does not contain %q", tc.path, tc.want)
 		}
 	}
 
-	// Only the page and its two assets exist. A directory listing or an
+	// Only the page and its four assets exist. A directory listing or an
 	// unexpected file would mean the embed grew a surface nobody reviewed.
 	for _, path := range []string{"/web/", "/web/index.html", "/..%2fapi/ui.go", "/nope.js"} {
 		rec := httptest.NewRecorder()
