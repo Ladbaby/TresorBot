@@ -27,6 +27,10 @@ type Sessions interface {
 
 type Settings struct {
 	DefaultWorkspace string `json:"default_workspace"`
+	// DefaultAdapter is what this Earth runs when a bot elected no agent runtime
+	// of its own. Empty means delegated work with no adapter fails here with a
+	// message rather than silently picking one.
+	DefaultAdapter string `json:"default_adapter"`
 	// AgentsDir is where agent adapters live. Each adapter supplies its own
 	// settings, so Earth no longer carries pi-specific path fields.
 	AgentsDir string `json:"agents_dir"`

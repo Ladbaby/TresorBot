@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/google/uuid"
@@ -15,8 +16,13 @@ type Bot struct {
 	Instructions string `json:"instructions"`
 	RunnerID     string `json:"runner_id"`
 	Workspace    string `json:"workspace"`
-	Adapter      string `json:"adapter"`
-	SharedWrite  bool   `json:"shared_write"`
+	// Adapter is the agent this bot runs on an Earth. Empty means it has no
+	// agent runtime at all: its chat is answered by the model, with the bot's
+	// memory and tools attached. A conversation elects a runtime for itself
+	// rather than the bot doing so here, because switching costs the prompt
+	// cache (see conversation_runtime.go).
+	Adapter     string `json:"adapter"`
+	SharedWrite bool   `json:"shared_write"`
 	Enabled      bool   `json:"enabled"`
 	Revision     int64  `json:"revision"`
 	// MaxConcurrency is how many tasks this bot may run at once across the fleet.
@@ -68,7 +74,8 @@ func validBot(b Bot) bool {
 		len(b.Instructions) <= 65536 && len(b.Workspace) <= 4096 &&
 		strings.TrimSpace(b.Alias) == b.Alias && b.Alias != "" &&
 		!strings.ContainsAny(b.Alias, "\r\n\t ") && strings.TrimSpace(b.Name) != "" &&
-		ValidAdapterName(b.Adapter) &&
+		// An empty adapter is the ordinary state: the bot has no agent runtime.
+		(b.Adapter == "" || ValidAdapterName(b.Adapter)) &&
 		b.MaxConcurrency >= 1 && b.MaxConcurrency <= MaxConcurrencyCeiling &&
 		(b.Kind == "" || b.Kind == Worker)
 }
@@ -97,6 +104,11 @@ func (s *Store) UpdateRunnerMetadata(id, workspace, platform, adapters string) e
 func (s *Store) RunnerAdapters(id string) ([]string, error) {
 	var raw string
 	if err := s.db.QueryRow(`SELECT COALESCE(adapters,'') FROM runners WHERE id=?`, id).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// A caller asking about a runner that does not exist is asking a
+			// question with a known answer: there is no such Earth.
+			return nil, ErrNotFound
+		}
 		return nil, err
 	}
 	if raw == "" {
@@ -132,9 +144,6 @@ func changed(r sql.Result, err error) error {
 func (s *Store) CreateBot(b Bot) (Bot, error) {
 	b.ID = uuid.NewString()
 	b.Revision = 1
-	if b.Adapter == "" {
-		b.Adapter = "pi"
-	}
 	if b.MaxConcurrency < 1 {
 		b.MaxConcurrency = 1
 	}
@@ -426,7 +435,7 @@ func workerIDTx(tx *sql.Tx) (string, error) {
 	}
 	id = uuid.NewString()
 	if _, err = tx.Exec(`INSERT INTO bots(id,alias,name,instructions,workspace,adapter,shared_write,enabled,kind,max_concurrency) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		id, WorkerAlias, "Worker", "", "", "pi", false, true, Worker, WorkerDefaultConcurrency); err != nil {
+		id, WorkerAlias, "Worker", "", "", "", false, true, Worker, WorkerDefaultConcurrency); err != nil {
 		return "", err
 	}
 	return id, nil

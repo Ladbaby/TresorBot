@@ -48,6 +48,11 @@ func (h *Handler) Contacts(botID string) ([]ContactView, error) {
 type EarthView struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+	// Adapters is what the Earth reported it can run. A runtime switch must name
+	// one of these, so listing them is how a bot picks a valid agent instead of
+	// guessing a name and being refused. Absent means the Earth has not reported
+	// its catalogue yet, which is not the same as offering nothing.
+	Adapters []string `json:"adapters,omitempty"`
 }
 
 // Earths lists non-revoked runners available as SendToEarth targets.
@@ -64,7 +69,11 @@ func (h *Handler) Earths() ([]EarthView, error) {
 		if len(out) >= 100 {
 			return nil, errors.New("earths exceed tool limit")
 		}
-		out = append(out, EarthView{r.ID, r.Name})
+		adapters, err := h.s.RunnerAdapters(r.ID)
+		if err != nil {
+			adapters = nil
+		}
+		out = append(out, EarthView{ID: r.ID, Name: r.Name, Adapters: adapters})
 	}
 	return out, nil
 }
@@ -90,6 +99,11 @@ func (h *Handler) DelegationDefinitions(botID string) ([]map[string]any, error) 
 		// Worker: no memory, no delegation. It returns a final message to its caller.
 		return definitions, nil
 	}
+	// The runtime switch ships for every brain, whatever its contacts: it is
+	// about this conversation's own execution, not about reaching anyone. Its
+	// schema is static -- no per-bot enum -- so the MCP bridge's process-lifetime
+	// cache of /definitions stays correct.
+	definitions = append(definitions, map[string]any{"name": "TresorBotRuntimeSwitch", "description": "Switch THIS conversation onto a real machine and a coding agent, or clear it back to a plain conversation. By default you have no agent runtime: you answer as a conversation, with your memory and tools. Call this only when the person asks for it, or when the work plainly needs a machine (a shell, files, a repository). It is expensive: the conversation starts on a different runtime, your prompt cache is lost, so do it at most once per conversation and never as a routine step. Send earth and agent together, plus compacted_conversation: a summary of what this conversation has done so far, which becomes the new runtime's only history and must stand on its own. To go back to a plain conversation, send clear: true with compacted_conversation and no earth or agent. Use TresorBotEarthList to see the Earths and the agents each one reports.", "parameters": map[string]any{"type": "object", "properties": map[string]any{"earth": map[string]any{"type": "string", "maxLength": 256, "description": "Earth id or name to run this conversation on. Omit only when clearing."}, "agent": map[string]any{"type": "string", "maxLength": 64, "description": "The agent adapter to run on that Earth, for example pi. Omit only when clearing."}, "compacted_conversation": map[string]any{"type": "string", "maxLength": 65536, "description": "A summary of this conversation so far. The new runtime has no other history, so it must be complete enough to continue from."}, "clear": map[string]any{"type": "boolean", "description": "Set true to drop the agent runtime and return this conversation to a plain conversation."}}, "required": []string{"compacted_conversation"}, "additionalProperties": false}, "operation": "execute-tool", "label": "TresorBotRuntimeSwitch"})
 	if len(contacts) == 0 {
 		return definitions, nil
 	}

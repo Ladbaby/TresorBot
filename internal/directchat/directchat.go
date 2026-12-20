@@ -154,7 +154,12 @@ func Configured(cfg Config) bool {
 // person using Cherry Studio. That is the whole point of the design -- the bot
 // the user picked is the alias that decides the answer, and the mapping from
 // alias to real model stays in Tresor where a human can see it.
-func (c *Client) Chat(ctx context.Context, alias string, messages []Message) (Reply, error) {
+//
+// conversation identifies the conversation to Tresor, so a tool call made while
+// answering can act on this conversation alone -- a conversation may elect its
+// own agent runtime. It is sent as a header rather than as a body field because
+// the body is an ordinary chat completion request that Tresor validates strictly.
+func (c *Client) Chat(ctx context.Context, alias string, messages []Message, conversation string) (Reply, error) {
 	alias = strings.TrimSpace(alias)
 	if alias == "" {
 		return Reply{}, errors.New("a chat needs a bot alias")
@@ -185,6 +190,12 @@ func (c *Client) Chat(ctx context.Context, alias string, messages []Message) (Re
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Authorization", "Bearer "+c.cfg.APIKey)
+	// Every call Sun makes carries the conversation, so Tresor can hand it back on
+	// a tool call and a conversation can elect its own runtime. The header is echoed
+	// by Tresor rather than stripped, which is why it is this name and not x-tresor-*.
+	if conversation = strings.TrimSpace(conversation); conversation != "" && len(conversation) <= 256 && !strings.ContainsAny(conversation, "\r\n\x00") {
+		req.Header.Set("X-Tresorbot-Session-Id", conversation)
+	}
 
 	resp, err := c.cfg.Client.Do(req)
 	if err != nil {

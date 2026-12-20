@@ -45,7 +45,7 @@ func UpdateEarthSettings(path, revision string, fields map[string]string) (Confi
 	mapping := doc.Content[0]
 	for key, value := range fields {
 		switch key {
-		case "default_workspace", "agents_dir", "node_path", "pi_path", "pi_cli_path":
+		case "default_workspace", "default_adapter", "agents_dir", "node_path", "pi_path", "pi_cli_path":
 		default:
 			return Config{}, "", errors.New("unsupported Earth setting")
 		}
@@ -64,6 +64,19 @@ func UpdateEarthSettings(path, revision string, fields map[string]string) (Confi
 			info, e := os.Stat(resolved)
 			if !filepath.IsAbs(resolved) || (filepath.Clean(resolved) != filepath.Clean(fallback) && (e != nil || !info.IsDir())) {
 				return Config{}, "", errors.New("default workspace must be an existing absolute directory on Earth")
+			}
+		}
+		if key == "default_adapter" && value != "" {
+			// The value is a file-name slug that has to match an installed adapter,
+			// so a typo is refused here instead of surfacing later as a bot task
+			// that cannot run.
+			if len(value) > 64 {
+				return Config{}, "", errors.New("default adapter must be a lowercase slug such as pi")
+			}
+			for i, ch := range value {
+				if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || (ch == '-' || ch == '_') && i > 0) {
+					return Config{}, "", errors.New("default adapter must be a lowercase slug such as pi")
+				}
 			}
 		}
 		found := false

@@ -8,7 +8,25 @@ import (
 	"strings"
 
 	"tresorbot/internal/bottools"
+	"tresorbot/internal/store"
 )
+
+// conversationKeyForTask is the identity a runtime pin is stored under.
+//
+// It is the session id the task was admitted with, not the conversation id: the
+// conversation row is closed and re-opened on every switch (an adapter cannot
+// resume another adapter's session), while the session id is what the person's
+// chat keeps pointing at. Keying on the conversation id would lose the pin at the
+// exact moment the switch happened.
+func conversationKeyForTask(task store.Task) string {
+	var input struct {
+		SessionID string `json:"session_id"`
+	}
+	if json.Unmarshal(task.Input, &input) != nil {
+		return ""
+	}
+	return input.SessionID
+}
 
 func (a *Application) nativeTools() http.Handler {
 	tools := a.newTools()
@@ -78,6 +96,10 @@ func (a *Application) nativeTools() http.Handler {
 			return
 		}
 		scope := bottools.Scope{AssignmentID: request.AssignmentID, BotID: task.BotID, Epoch: request.Epoch, RunnerID: runner}
+		// The conversation key is the session id the task was admitted with, which
+		// is what the runtime pin is stored under. Reading it from the task rather
+		// than from the request keeps a tool call bound to the turn it belongs to.
+		scope.ConversationKey = conversationKeyForTask(task)
 		call := bottools.Request{OperationID: request.OperationID, Tool: request.Tool, Arguments: request.Arguments, Reconcile: request.Reconcile}
 		if request.Tool == "TresorBotSendMessage" {
 			child, payload, status, err := tools.PrepareDelegation(r.Context(), scope, call)
@@ -121,6 +143,21 @@ func (a *Application) nativeTools() http.Handler {
 			if err != nil {
 				fail(503, "tools_unavailable")
 				return
+			}
+			reply(status, payload)
+			return
+		}
+		if request.Tool == bottools.RuntimeSwitchTool {
+			payload, status, err := tools.SwitchRuntime(r.Context(), scope, call)
+			if err != nil {
+				fail(503, "tools_unavailable")
+				return
+			}
+			// A switch changes where this conversation's next turn is dispatched, so
+			// the dispatcher is woken to pick the newly pinned work up rather than
+			// waiting for the next unrelated event.
+			if status == 200 {
+				a.dispatch.Wake()
 			}
 			reply(status, payload)
 			return

@@ -21,6 +21,10 @@ type Scope struct {
 	// DirectChat marks a gateway alias-resolved turn with no execution
 	// authority and no durable parent task. Delegation synthesizes a parent.
 	DirectChat bool
+	// ConversationKey identifies the conversation this turn belongs to, so a
+	// tool can act on it alone rather than on the whole bot. Empty means the turn
+	// carries no conversation identity, and tools that need one must refuse.
+	ConversationKey string
 }
 type Request struct {
 	OperationID, Tool string

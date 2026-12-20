@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"tresorbot/internal/store"
@@ -58,6 +59,18 @@ func ChatInvoker(st *store.Store, wake func(), parse func(json.RawMessage, strin
 				keySeen = true
 				key = v[0]
 			}
+		}
+		// The conversation the pin is stored under. Tresor's conversation id wins
+		// over a client-supplied session header because it is the same string the
+		// tool call carried, and the pin must be looked up by the key it was
+		// written with -- a mismatch would silently run the turn on the wrong
+		// runtime, or on none.
+		if input.Conversation != "" {
+			if len(input.Conversation) > 256 || strings.ContainsAny(input.Conversation, "\r\n\x00") {
+				chatFailure(w, 400, "invalid_conversation_id")
+				return
+			}
+			sessionID, sessionSeen = input.Conversation, true
 		}
 		var task store.Task
 		if _, chat := payload["chat"]; chat {

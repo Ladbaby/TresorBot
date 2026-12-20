@@ -28,10 +28,13 @@ type Runner struct {
 	Revoked          bool   `json:"revoked"`
 	DefaultWorkspace string `json:"default_workspace,omitempty"`
 	Platform         string `json:"platform,omitempty"`
+	// DefaultAdapter is what this Earth runs when a bot elected no agent runtime
+	// of its own, as reported at hello. Empty means it offers no fallback.
+	DefaultAdapter string `json:"default_adapter,omitempty"`
 }
 
 func (s *Store) ListRunners() ([]Runner, error) {
-	rows, e := s.db.Query(`SELECT id,name,revoked,default_workspace,platform FROM runners ORDER BY name,id`)
+	rows, e := s.db.Query(`SELECT id,name,revoked,default_workspace,platform,COALESCE(default_adapter,'') FROM runners ORDER BY name,id`)
 	if e != nil {
 		return nil, e
 	}
@@ -39,7 +42,7 @@ func (s *Store) ListRunners() ([]Runner, error) {
 	out := []Runner{}
 	for rows.Next() {
 		var r Runner
-		if e = rows.Scan(&r.ID, &r.Name, &r.Revoked, &r.DefaultWorkspace, &r.Platform); e != nil {
+		if e = rows.Scan(&r.ID, &r.Name, &r.Revoked, &r.DefaultWorkspace, &r.Platform, &r.DefaultAdapter); e != nil {
 			return nil, e
 		}
 		out = append(out, r)
@@ -196,6 +199,19 @@ func (s *Store) ClaimNext(botID, runnerID string) (Assignment, error) {
 		return Assignment{}, e
 	}
 	a, e := claimTask(tx, id, runnerID)
+	if errors.Is(e, ErrAdapterRequired) {
+		// The task can never run, so it is failed with an actionable message rather
+		// than left queued. The transaction is kept: rolling back would put the
+		// task back and the dispatcher stops at the first error, wedging every
+		// later turn of the bot.
+		if ferr := s.failUnrunnable(tx, id, runnerID); ferr != nil {
+			return Assignment{}, ferr
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			return Assignment{}, cerr
+		}
+		return Assignment{}, ErrNotFound
+	}
 	if e != nil {
 		return a, e
 	}
@@ -261,6 +277,14 @@ func (s *Store) ClaimNextForRunner(runnerID string, localBots ...string) (Assign
 		a, err := claimTask(tx, id, runnerID)
 		if err == nil {
 			return a, tx.Commit()
+		}
+		if errors.Is(err, ErrAdapterRequired) {
+			// Failed with an actionable message; keep going so one unrunnable task
+			// does not hide the work behind it.
+			if ferr := s.failUnrunnable(tx, id, runnerID); ferr != nil {
+				return Assignment{}, ferr
+			}
+			continue
 		}
 		if errors.Is(err, ErrConflict) || errors.Is(err, ErrInvalid) || errors.Is(err, ErrDisabled) {
 			continue

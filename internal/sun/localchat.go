@@ -156,7 +156,7 @@ func (l *localChat) answer(ctx context.Context, bot store.Bot, task store.Task) 
 		l.settle(task, "failed", map[string]any{"code": "unreadable_turn", "message": "the message could not be read"})
 		return
 	}
-	reply, err := l.client.Chat(ctx, bot.Alias, messages)
+	reply, err := l.client.Chat(ctx, bot.Alias, messages, conversationKeyForTask(task))
 	if err != nil {
 		// A model that is down or a bad alias is worth retrying: the transcript is
 		// durable, so a retry costs one call and no lost context. Only a cancelled

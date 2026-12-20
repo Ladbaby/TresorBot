@@ -664,11 +664,13 @@ func (a *API) events(w http.ResponseWriter, r *http.Request) {
 
 // checkAdapter validates a proposed adapter against the runner that will run it.
 //
-// A runner that has never advertised any adapter is treated as unknown rather
-// than incompatible: refusing there would break every existing deployment whose
-// Earth has not yet reported its catalogue.
+// An empty adapter is a real choice, not an omission: it means the bot has no
+// agent runtime and its chat is answered by the model. A runner that has never
+// advertised any adapter is treated as unknown rather than incompatible:
+// refusing there would break every existing deployment whose Earth has not yet
+// reported its catalogue.
 func (a *API) checkAdapter(botID string, runnerID, adapter *string) error {
-	if adapter == nil {
+	if adapter == nil || *adapter == "" {
 		return nil
 	}
 	if !store.ValidAdapterName(*adapter) {

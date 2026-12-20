@@ -31,6 +31,12 @@ type Store interface {
 type metadataUpdater interface {
 	UpdateRunnerMetadata(id, workspace, platform, adapters string) error
 }
+
+// defaultAdapterUpdater records the adapter an Earth runs when a bot elected
+// none. Optional so a store that predates the field is not required to have it.
+type defaultAdapterUpdater interface {
+	UpdateRunnerDefaultAdapter(id, adapter string) error
+}
 type Reconciler interface {
 	ReconcileRunner(string, []contracts.AssignmentEvidence) error
 }
@@ -244,7 +250,7 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if hello || reconciled {
 					return
 				}
-				if m.DefaultWorkspace != "" || m.Platform != "" || len(m.Adapters) > 0 {
+				if m.DefaultWorkspace != "" || m.Platform != "" || len(m.Adapters) > 0 || m.DefaultAdapter != "" {
 					encoded := ""
 					if len(m.Adapters) > 0 {
 						b, err := json.Marshal(m.Adapters)
@@ -255,6 +261,13 @@ func (h *Hub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 					u, ok := h.store.(metadataUpdater)
 					if !ok || !h.generationOK(id, gen) || u.UpdateRunnerMetadata(id, m.DefaultWorkspace, m.Platform, encoded) != nil {
+						return
+					}
+					// The default adapter is recorded separately so a runner that
+					// reports no catalogue still learns one, and so clearing it is a
+					// single call rather than an empty-string special case in the
+					// adapters JSON.
+					if d, ok := h.store.(defaultAdapterUpdater); ok && h.generationOK(id, gen) && d.UpdateRunnerDefaultAdapter(id, m.DefaultAdapter) != nil {
 						return
 					}
 				}

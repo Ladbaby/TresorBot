@@ -23,7 +23,10 @@ func openTest(t *testing.T) *Store {
 }
 func botTest(t *testing.T, s *Store, alias string) Bot {
 	t.Helper()
-	b, err := s.CreateBot(Bot{Alias: alias, Name: alias, Enabled: true, Workspace: "workspace", Instructions: "original"})
+	// An adapter is named so this bot can be dispatched to an Earth. A bot with no
+	// agent runtime is refused at claim time, which is the behaviour the
+	// runtime-switch feature introduced.
+	b, err := s.CreateBot(Bot{Alias: alias, Name: alias, Adapter: "pi", Enabled: true, Workspace: "workspace", Instructions: "original"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,7 +359,7 @@ func TestClaimUsesAdmittedRunnerSnapshot(t *testing.T) {
 	must(t, err)
 	second, err := s.CreateRunner("second")
 	must(t, err)
-	b, err := s.CreateBot(Bot{Alias: "bot/pinned", Name: "Pinned", RunnerID: first, Workspace: t.TempDir(), Enabled: true})
+	b, err := s.CreateBot(Bot{Alias: "bot/pinned", Name: "Pinned", RunnerID: first, Workspace: t.TempDir(), Adapter: "pi", Enabled: true})
 	must(t, err)
 	task, _, err := s.AdmitTask(b.ID, "", "", []byte(`{}`))
 	must(t, err)

@@ -40,7 +40,7 @@ func TestScopedIntegrationRegistersAndExecutesMemoryThroughSun(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	bot, e := app.store.CreateBot(store.Bot{Alias: "bot/personal", Name: "Personal", RunnerID: runner, Workspace: root, Enabled: true})
+	bot, e := app.store.CreateBot(store.Bot{Alias: "bot/personal", Name: "Personal", RunnerID: runner, Workspace: root, Adapter: "pi", Enabled: true})
 	if e != nil {
 		t.Fatal(e)
 	}

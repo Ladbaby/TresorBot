@@ -224,6 +224,13 @@ type ManagedToolRequest struct {
 	Tool        string           `json:"tool"`
 	Arguments   json.RawMessage  `json:"arguments"`
 	Reconcile   bool             `json:"reconcile"`
+	// ConversationID names the client conversation this tool call belongs to, so
+	// a tool can act on that conversation alone. Tresor sends it because it is the
+	// only side that knows one: ExecutionID is derived from the requested model
+	// and a per-request replay key, so it does not identify a conversation. It is
+	// optional, because an older Tresor sends none, and a tool that needs it
+	// refuses rather than guessing.
+	ConversationID string `json:"conversation_id,omitempty"`
 }
 
 func validOperationID(id string) bool {
@@ -244,6 +251,12 @@ func (r ManagedToolRequest) Validate() error {
 	// otherwise fully specified by its name, arguments and operation id.
 	if r.Execution.AliasID == "" || r.Execution.ExecutionID == "" || !validOperationID(r.OperationID) || r.Tool == "" || len(r.Arguments) == 0 || !json.Valid(r.Arguments) {
 		return errors.New("invalid managed tool request")
+	}
+	// The conversation id is stored as a lookup key and echoed in replies, so a
+	// control character or an unbounded value is refused here rather than at the
+	// store.
+	if len(r.ConversationID) > 256 || strings.ContainsAny(r.ConversationID, "\r\n\x00") {
+		return errors.New("invalid conversation id")
 	}
 	return nil
 }

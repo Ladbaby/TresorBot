@@ -43,6 +43,10 @@ type Input struct {
 	BindingID string          `json:"binding_id"`
 	Request   json.RawMessage `json:"request"`
 	Body      json.RawMessage `json:"body"`
+	// Conversation names the client conversation this turn belongs to, so a
+	// conversation can elect its own runtime. It is optional: an older Tresor
+	// sends none, which simply means no conversation can be pinned from this turn.
+	Conversation string `json:"conversation,omitempty"`
 }
 type Options struct {
 	Token, BindingID string
@@ -53,8 +57,9 @@ type Options struct {
 	// ChatDecision builds the managed-tools decision for a direct client chat:
 	// the resolved downstream answers with the bot's memory + tools attached,
 	// without substituting an Earth Pi session. It receives the request binding
-	// so tool calls can be scoped to this chat's execution.
-	ChatDecision func(bot store.Bot, bindingID, clientFormat string) (any, error)
+	// so tool calls can be scoped to this chat's execution, and the client's
+	// conversation so a conversation can elect its own runtime.
+	ChatDecision func(bot store.Bot, bindingID, clientFormat, conversation string) (any, error)
 	Invoke       func(http.ResponseWriter, *http.Request, Input, store.Bot)
 	ValidateChat func(raw json.RawMessage, alias, format string) error
 	Tools        func(http.ResponseWriter, *http.Request, json.RawMessage)
@@ -216,13 +221,19 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if r.URL.Path == "/integration/prepare" {
-		// Direct chat: the resolved downstream answers, with the bot's memory and
+		// A conversation that elected a runtime runs on an Earth, so the whole
+		// request is handed to Sun as a task instead of being answered here.
+		if s.conversationPinned(*bot, input.Conversation) {
+			output(w, 200, map[string]any{"decision": map[string]any{"kind": "intercept", "service": "local", "operation": "invoke", "payload": input}})
+			return
+		}
+		// Otherwise the resolved downstream answers, with the bot's memory and
 		// tools attached. No Earth Pi session substitutes the request.
 		if s.o.ChatDecision == nil {
 			fail(w, 503, "integration_unavailable")
 			return
 		}
-		decision, derr := s.o.ChatDecision(*bot, input.BindingID, clientFormat)
+		decision, derr := s.o.ChatDecision(*bot, input.BindingID, clientFormat, input.Conversation)
 		if derr != nil {
 			fail(w, 503, "integration_unavailable")
 			return
@@ -230,9 +241,27 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		output(w, 200, map[string]any{"decision": decision})
 		return
 	}
-	// The historical whole-request substitution path is retired: a direct chat
-	// is never replaced by a bot task's output here.
-	fail(w, 409, "chat_intercept_retired")
+	// The whole-request substitution path stays retired for a plain conversation:
+	// a direct chat is never replaced by a bot task's output. It is used only for
+	// a conversation that asked for an agent runtime, which is the one case where
+	// the answer genuinely has to come from a machine.
+	if !s.conversationPinned(*bot, input.Conversation) || s.o.Invoke == nil {
+		fail(w, 409, "chat_intercept_retired")
+		return
+	}
+	s.o.Invoke(w, r, input, *bot)
+}
+
+// conversationPinned reports whether a conversation elected an agent runtime.
+//
+// An unknown or empty conversation is not pinned: that is the ordinary case, and
+// a lookup failure must not silently move a chat onto a machine.
+func (s *Service) conversationPinned(bot store.Bot, conversation string) bool {
+	if conversation == "" {
+		return false
+	}
+	rt, err := s.o.Store.GetConversationRuntime(bot.ID, conversation)
+	return err == nil && rt.Pinned()
 }
 
 // supportedClientFormat reports whether a bot can answer a request from this

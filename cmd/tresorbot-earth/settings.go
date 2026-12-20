@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"tresorbot/internal/agent"
 	"tresorbot/internal/agents"
@@ -50,6 +51,31 @@ func (s *settingsState) workspace() string {
 	}
 	return c.DefaultWorkspace
 }
+// defaultAdapter is the adapter this Earth runs when the bot elected none. It
+// is reported at hello so Sun can fill it in at claim time, and it is only
+// offered when an adapter with that name is actually installed: advertising one
+// that is not there would turn a clear refusal into a failed task later.
+func (s *settingsState) defaultAdapter() string {
+	name := strings.TrimSpace(s.snapshot().DefaultAdapter)
+	if name == "" {
+		return ""
+	}
+	dir, err := config.AgentsDir()
+	if err != nil {
+		return ""
+	}
+	installed, _, err := agents.Discover(dir)
+	if err != nil {
+		return ""
+	}
+	for _, a := range installed {
+		if a.Name == name {
+			return name
+		}
+	}
+	return ""
+}
+
 func (s *settingsState) connectionChanged(connected bool, state string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

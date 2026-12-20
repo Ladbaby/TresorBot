@@ -21,7 +21,12 @@ import (
 // guidance plus the TresorBot tool surface. The downstream model answers; the
 // tools give it access to the bot's memory and contacts. Used for both direct
 // chat and a Pi-driven task, so the downstream model sees the same brain.
-func (a *Application) botDecision(bot store.Bot, clientFormat string) (any, error) {
+//
+// conversationKey names the conversation this decision is being built for. It is
+// what a runtime switch is stored against, and what carries a handover summary
+// from a previous runtime into this one. Empty means the turn has no
+// identifiable conversation, which only costs the ability to switch.
+func (a *Application) botDecision(bot store.Bot, clientFormat, conversationKey string) (any, error) {
 	delegation, err := a.bottools.DelegationDefinitions(bot.ID)
 	if err != nil {
 		return nil, err
@@ -32,8 +37,17 @@ func (a *Application) botDecision(bot store.Bot, clientFormat string) (any, erro
 		definitions = append(definitions, bottools.EnvironmentDefinitions()...)
 	}
 	instructions := "You are the bot " + bot.Name + ". Use TresorBotMemoryList, TresorBotMemoryRead and TresorBotMemoryWrite for durable memory. Private memory belongs to this bot; shared writes require permission. Use TresorBotContactsList to discover permitted recipients and TresorBotSendMessage for explicitly requested communication; it runs the recipient on an Earth and waits for its reply. Include only the context you intend to share. Read revisions before modifying existing Markdown."
+	instructions += " You answer as a conversation unless this conversation has been switched to an agent runtime; use TresorBotRuntimeSwitch only when the person asks for a machine or the work plainly needs one, since switching is expensive and loses the prompt cache."
 	if index, err := a.memory.Index(bot.ID, bot.ID); err == nil && strings.TrimSpace(index) != "" {
 		instructions += "\n\n" + index
+	}
+	// A conversation that arrived here from another runtime has a handover summary
+	// as its only history. It goes below the bot's own identity so the bot knows
+	// who it is before it reads what happened.
+	if conversationKey != "" {
+		if rt, err := a.store.GetConversationRuntime(bot.ID, conversationKey); err == nil && strings.TrimSpace(rt.Compacted) != "" {
+			instructions += "\n\nWhere this conversation got to before it moved to this runtime:\n" + rt.Compacted
+		}
 	}
 	// The stream policy shapes streaming response content only; the client's
 	// stream request always governs the transport.
@@ -85,12 +99,12 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 		Managed: func(input bridge.Input, bot store.Bot) (any, error) {
 			// No execution authority to verify: the bot is identified by the
 			// requested alias resolved in the bridge. Supply its tools and memory.
-			return a.botDecision(bot, input.Routing.ClientFormat)
+			return a.botDecision(bot, input.Routing.ClientFormat, input.Conversation)
 		},
-		ChatDecision: func(bot store.Bot, bindingID, clientFormat string) (any, error) {
+		ChatDecision: func(bot store.Bot, bindingID, clientFormat, conversation string) (any, error) {
 			// Direct chat: the resolved downstream model answers with the bot's
 			// memory and tools attached. No Earth Pi session substitutes it.
-			return a.botDecision(bot, clientFormat)
+			return a.botDecision(bot, clientFormat, conversation)
 		},
 		Tools: func(w http.ResponseWriter, r *http.Request, raw json.RawMessage) {
 			reply := func(status int, payload any) {
@@ -121,12 +135,25 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 			// authority. A gateway-registered turn carries a real assignment and
 			// keeps its authority check.
 			directChat := ex.AssignmentID == "chat"
-			scope := bottools.Scope{ExecutionID: ex.ExecutionID, AssignmentID: ex.AssignmentID, BotID: bot.ID, Alias: ex.AliasID, Service: ex.Service, Epoch: ex.Epoch, DirectChat: directChat}
+			scope := bottools.Scope{ExecutionID: ex.ExecutionID, AssignmentID: ex.AssignmentID, BotID: bot.ID, Alias: ex.AliasID, Service: ex.Service, Epoch: ex.Epoch, DirectChat: directChat,
+				// The client's conversation, forwarded by Tresor. Empty means this
+				// call belongs to no identifiable conversation, and a tool that
+				// needs one says so rather than acting on the whole bot.
+				ConversationKey: request.ConversationID}
 			toolRequest := bottools.Request{OperationID: request.OperationID, Tool: request.Tool, Arguments: request.Arguments, Reconcile: request.Reconcile}
 			if request.Tool == "TresorBotEarthList" {
 				payload, status, e := tools.ListEarthTool(r.Context(), toolRequest)
 				if e != nil {
 					failure(503, "tools_unavailable")
+					return
+				}
+				reply(status, payload)
+				return
+			}
+			if request.Tool == bottools.RuntimeSwitchTool {
+				payload, status, e := tools.SwitchRuntime(r.Context(), scope, toolRequest)
+				if e != nil {
+					failure(503, "tool_operation_uncertain")
 					return
 				}
 				reply(status, payload)

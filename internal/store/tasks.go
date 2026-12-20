@@ -237,6 +237,29 @@ func claimTask(tx *sql.Tx, id, runner string) (Assignment, error) {
 	if active >= limit {
 		return Assignment{}, ErrConflict
 	}
+	// A bot has no agent runtime of its own by default, but work that reached an
+	// Earth needs one to run at all. The Earth's own default adapter is the
+	// fallback, and it is written into the snapshot so the executor sees the same
+	// adapter this decision was made with.
+	if admitted.Adapter == "" {
+		if err = tx.QueryRow(`SELECT COALESCE(default_adapter,'') FROM runners WHERE id=?`, runner).Scan(&admitted.Adapter); err != nil {
+			return Assignment{}, err
+		}
+		if admitted.Adapter == "" {
+			// Nothing can run this task, now or later, until an operator sets a
+			// default adapter on an Earth or gives the bot one. The caller fails it
+			// rather than leaving it queued: the dispatcher stops at the first error,
+			// so one unrunnable task would wedge every later turn of the bot.
+			return Assignment{}, ErrAdapterRequired
+		}
+		snapshot, e := json.Marshal(admitted)
+		if e != nil {
+			return Assignment{}, e
+		}
+		if _, err = tx.Exec(`UPDATE tasks SET snapshot=? WHERE id=?`, string(snapshot), id); err != nil {
+			return Assignment{}, err
+		}
+	}
 	if admitted.Workspace == "" {
 		if err = tx.QueryRow(`SELECT default_workspace FROM runners WHERE id=?`, runner).Scan(&admitted.Workspace); err != nil {
 			return Assignment{}, err
@@ -261,6 +284,29 @@ func claimTask(tx *sql.Tx, id, runner string) (Assignment, error) {
 	}
 	return a, nil
 }
+// failUnrunnable settles a task that no Earth can run because neither the bot
+// nor the Earth names an agent. It runs inside the claim transaction and reports
+// whether the verdict could be recorded: the caller commits it, so the task is
+// closed with a message an operator can act on instead of staying queued.
+func (s *Store) failUnrunnable(tx *sql.Tx, taskID, runnerID string) error {
+	var alias string
+	if err := tx.QueryRow(`SELECT b.alias FROM tasks t JOIN bots b ON b.id=t.bot_id WHERE t.id=?`, taskID).Scan(&alias); err != nil {
+		return err
+	}
+	runnerName := runnerID
+	var name string
+	if err := tx.QueryRow(`SELECT name FROM runners WHERE id=?`, runnerID).Scan(&name); err == nil && name != "" {
+		runnerName = name
+	}
+	message := alias + " has no agent runtime and Earth " + runnerName + " has no default adapter. Give the bot an agent adapter, or set default_adapter on that Earth, then send the message again."
+	body, err := json.Marshal(map[string]string{"code": "no_agent_runtime", "message": message})
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`UPDATE tasks SET state='failed',result=? WHERE id=? AND state='queued'`, string(body), taskID)
+	return err
+}
+
 func reportTask(tx *sql.Tx, r Report) (Task, error) {
 	var taskID string
 	err := tx.QueryRow(`SELECT task_id FROM assignments WHERE id=? AND runner_id=? AND epoch=?`, r.AssignmentID, r.RunnerID, r.Epoch).Scan(&taskID)

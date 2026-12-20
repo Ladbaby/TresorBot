@@ -59,10 +59,28 @@ func (s *settingsState) uiOptions(path string) earthui.Options {
 				return earthui.Settings{}, "", earthui.ErrConflict
 			}
 			dir, _ := config.AgentsDir()
-			return earthui.Settings{DefaultWorkspace: c.DefaultWorkspace, AgentsDir: dir}, revision, err
+			return earthui.Settings{DefaultWorkspace: c.DefaultWorkspace, DefaultAdapter: c.DefaultAdapter, AgentsDir: dir}, revision, err
 		},
 		Save: func(in earthui.Settings, revision string) (string, error) {
-			c, next, err := config.UpdateEarthSettings(path, revision, map[string]string{"default_workspace": in.DefaultWorkspace})
+			// A default adapter that is not installed would look configured and then
+			// quietly report nothing, leaving every bot task with a confusing refusal.
+			if in.DefaultAdapter != "" {
+				dir, err := config.AgentsDir()
+				if err != nil {
+					return "", err
+				}
+				found := false
+				for _, name := range installedAdapters(dir) {
+					if name == in.DefaultAdapter {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return "", errors.New("that agent adapter is not installed on this Earth")
+				}
+			}
+			c, next, err := config.UpdateEarthSettings(path, revision, map[string]string{"default_workspace": in.DefaultWorkspace, "default_adapter": in.DefaultAdapter})
 			if err != nil {
 				if errors.Is(err, config.ErrConfigConflict) {
 					return "", earthui.ErrConflict

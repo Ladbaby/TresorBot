@@ -705,8 +705,17 @@ function adapterNames(earths, runnerId, currentAdapter) {
         for (const a of (r.adapters || [])) names.add(a);
     }
     if (currentAdapter) names.add(currentAdapter);
-    if (names.size === 0) names.add('pi');
     return [...names].sort();
+}
+
+// adapterChoices is the picker for an agent adapter. "No agent runtime" comes
+// first and is the default: a bot is a conversation identity whose chat the
+// model answers, and an agent is only needed when work must run on a machine.
+// Leaving it empty is a real choice, not an unset field, so it is never dropped
+// from the list the way an absent value used to be.
+function adapterChoices(earths, runnerId, currentAdapter) {
+    return [{ label: 'No agent runtime — the bot answers as a conversation', value: '' }]
+        .concat(adapterNames(earths, runnerId, currentAdapter).map(n => ({ label: n, value: n })));
 }
 
 // taskRow is the shared shape for any list of work. Clicking it opens the
@@ -787,7 +796,7 @@ function openCreateBot(earths) {
         body.append(el('p', 'A bot is a conversation identity with its own instructions and memory. It needs no Earth to exist; an Earth is only where its work runs.', 'muted'));
         const aliasIn = field(body, 'Alias (what you address it by)', '');
         const nameIn = field(body, 'Display name', '');
-        const adapterPick = dropdown(body, 'Agent adapter', adapterNames(earths, null).map(n => ({ label: n, value: n })), 'pi');
+        const adapterPick = dropdown(body, 'Agent adapter', adapterChoices(earths, null, ''), '');
 
         const actions = el('div', null, 'actions');
         btn(actions, 'Create bot', async () => {
@@ -919,7 +928,7 @@ function botDetail(b, allBots, earths) {
         render();
     });
 
-    dropdown(ident, 'Agent adapter', adapterNames(earths, b.runner_id, b.adapter).map(n => ({ label: n, value: n })), b.adapter || '', async (value) => {
+    dropdown(ident, 'Agent adapter', adapterChoices(earths, b.runner_id, b.adapter), b.adapter || '', async (value) => {
         await savePUT({ adapter: value }, 'Adapter');
     });
 
@@ -1202,6 +1211,7 @@ function earthDetail(r) {
         ['Platform', r.platform || 'Not reported', false],
         ['Default workspace', r.default_workspace || 'Not configured', true],
         ['Adapters', (r.adapters || []).length ? r.adapters.join(', ') : 'None reported', false],
+        ['Default adapter', r.default_adapter || 'None', false],
     ]) {
         const f = el('div', null, wide ? 'fact fact-value-wide' : 'fact');
         f.append(el('div', label, 'fact-label'), el('div', value, 'fact-value'));

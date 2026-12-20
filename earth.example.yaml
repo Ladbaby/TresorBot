@@ -9,6 +9,8 @@ state_dir: "./earth-state"
 bind_addr: "127.0.0.1:11521"
 # Defaults to ~/.tresorbot/workspace on this Earth
 # default_workspace: "~/.tresorbot/workspace"
+# The agent this Earth runs when a bot has no agent runtime of its own. Defaults to pure chat client instead of agent
+# default_adapter: "pi"
 # Set true to run headless without Earth's local dashboard.
 ui_disabled: false
 admin_password: your-earth-admin-password

@@ -21,6 +21,10 @@ var (
 	// while a busy conversation clears on its own and the upstream should retry.
 	ErrConversationBusy = errors.New("conversation has an unsettled turn")
 	ErrWorkspaceRequired = errors.New("runner default workspace required")
+	// ErrAdapterRequired means an Earth was asked to run a bot that elected no
+	// agent runtime, and the Earth has no default adapter either. It is a
+	// refusal, not a transient condition: nothing changes until someone sets one.
+	ErrAdapterRequired = errors.New("bot has no agent runtime and this Earth has no default adapter")
 )
 
 type Store struct{ db *sql.DB }
@@ -52,7 +56,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 13
+const supportedSchema = 14
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -237,6 +241,26 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration 13: %w", err)
 		}
 		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(13)`); err != nil {
+			return err
+		}
+	}
+	if version < 14 {
+		// A bot has no agent runtime of its own by default: it is a conversation
+		// identity whose chat is answered by the model. When the agent decides the
+		// work needs a real machine it pins THIS conversation to an Earth and an
+		// adapter, and every later turn of that conversation runs there until it is
+		// cleared. The pin is per conversation rather than on the bot row because a
+		// runtime switch costs the prompt cache and must not leak into the owner's
+		// other conversations.
+		if _, err = tx.Exec(`CREATE TABLE conversation_runtimes(bot_id TEXT NOT NULL REFERENCES bots(id),conversation_key TEXT NOT NULL,runner_id TEXT REFERENCES runners(id),adapter TEXT NOT NULL DEFAULT '',compacted TEXT NOT NULL DEFAULT '',updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(bot_id,conversation_key))`); err != nil {
+			return fmt.Errorf("migration 14: %w", err)
+		}
+		// An Earth's own default adapter, so work that needs a machine still has one
+		// when the bot elected no runtime.
+		if _, err = tx.Exec(`ALTER TABLE runners ADD COLUMN default_adapter TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("migration 14: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(14)`); err != nil {
 			return err
 		}
 	}

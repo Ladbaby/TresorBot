@@ -215,6 +215,14 @@ func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input
 	if sessionID == "" {
 		sessionID = uuid.NewString()
 	}
+	// A conversation may have elected a runtime for itself. Resolving that here
+	// means one place applies it, so the snapshot the Earth reads, the
+	// target_runner_id the dispatcher honours, and the instructions the agent is
+	// given all agree without any caller knowing the pin exists.
+	admitted, target, err := s.pinnedBot(tx, bot, sessionID)
+	if err != nil {
+		return Task{}, false, err
+	}
 	var conversationID, previousTask string
 	var previousInput []byte
 	err = tx.QueryRow(`SELECT id,last_input,COALESCE(task_id,'') FROM conversations WHERE bot_id=? AND scope=? AND session_id=?`, botID, scope, sessionID).Scan(&conversationID, &previousInput, &previousTask)
@@ -239,8 +247,11 @@ func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input
 			// on it; there is nothing to wait for.
 			previous.CancelRequested = false
 		}
-		// A changed bot must not silently reuse another execution context.
-		if !sameExecutionContext(previous.Snapshot, bot) {
+		// A changed bot must not silently reuse another execution context. The
+		// comparison is against the admitted view, not the bare row: a pinned
+		// conversation's adapter, runner and instructions all come from the pin,
+		// so comparing the row instead would reject every second turn of it.
+		if !sameExecutionContext(previous.Snapshot, admitted) {
 			return Task{}, false, ErrConflict
 		}
 		var old struct {
@@ -280,8 +291,12 @@ func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input
 	if !validJSON(canonical) {
 		return Task{}, false, ErrInvalid
 	}
-	task := Task{ID: uuid.NewString(), BotID: botID, State: "queued", Input: canonical, Snapshot: snapshot(bot)}
-	if _, err = tx.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state) VALUES(?,?,?,?,?)`, task.ID, task.BotID, task.Input, task.Snapshot, task.State); err != nil {
+	// A conversation may have elected a runtime for itself. The pin is applied
+	// here, at the one place every turn is admitted, so it reaches the snapshot
+	// the Earth reads and the target_runner_id the dispatcher honours without
+	// any caller having to know it exists.
+	task := Task{ID: uuid.NewString(), BotID: botID, State: "queued", Input: canonical, Snapshot: snapshot(admitted), TargetRunnerID: target}
+	if _, err = tx.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state,target_runner_id) VALUES(?,?,?,?,?,NULLIF(?,''))`, task.ID, task.BotID, task.Input, task.Snapshot, task.State, task.TargetRunnerID); err != nil {
 		return Task{}, false, err
 	}
 	if _, err = tx.Exec(`UPDATE conversations SET last_input=?,task_id=? WHERE id=?`, canonical, task.ID, conversationID); err != nil {

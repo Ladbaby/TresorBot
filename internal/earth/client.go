@@ -33,6 +33,10 @@ type Options struct {
 	// Adapters reports the agent adapters this Earth can run. It is a callback
 	// because the catalogue is discovered from disk and can change on reload.
 	Adapters func(context.Context) ([]contracts.RunnerAdapter, error)
+	// DefaultAdapter names the adapter this Earth runs when a bot elected none,
+	// so delegated work still finds a machine after bots stopped defaulting to an
+	// agent of their own. Empty means this Earth offers no fallback.
+	DefaultAdapter func() string
 	// Logf records why an execution failed. Without it an operator only sees
 	// the opaque execution_unavailable terminal and cannot tell a missing
 	// adapter from a broken workspace.
@@ -177,6 +181,9 @@ func (c *Client) session(ctx context.Context) error {
 	hello := contracts.Control{RunnerRecord: c.record("hello"), Platform: runtime.GOOS}
 	if c.o.DefaultWorkspace != nil {
 		hello.DefaultWorkspace = c.o.DefaultWorkspace()
+	}
+	if c.o.DefaultAdapter != nil {
+		hello.DefaultAdapter = c.o.DefaultAdapter()
 	}
 	if c.o.Adapters != nil {
 		// A discovery failure must not stop Earth from connecting: it can still

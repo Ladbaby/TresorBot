@@ -30,6 +30,10 @@ type Control struct {
 	// Adapters lists the agent adapters this Earth can run, so Sun can offer
 	// only adapters that will actually work on the runner a bot is placed on.
 	Adapters []RunnerAdapter `json:"adapters,omitempty"`
+	// DefaultAdapter is the adapter this Earth runs when a bot elected none. It
+	// is what lets delegated work still find a machine after bots stopped
+	// defaulting to an agent of their own.
+	DefaultAdapter string `json:"default_adapter,omitempty"`
 }
 
 // RunnerAdapter is one adapter as advertised by a runner at hello.
@@ -59,12 +63,17 @@ func (c Control) Validate() error {
 			}
 			seen[a.Name] = true
 		}
+		// A default adapter the Earth cannot actually run is a configuration
+		// mistake worth reporting at hello, not at the moment a bot's task fails.
+		if c.DefaultAdapter != "" && (!validAdapterName(c.DefaultAdapter) || (len(c.Adapters) > 0 && !seen[c.DefaultAdapter])) {
+			return errors.New("default adapter is not one this Earth offers")
+		}
 	case "heartbeat", "ready":
-		if c.AssignmentID != "" || c.Epoch != 0 || len(c.Assignments) != 0 || c.Sequence != 0 || c.EventID != "" || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 {
+		if c.AssignmentID != "" || c.Epoch != 0 || len(c.Assignments) != 0 || c.Sequence != 0 || c.EventID != "" || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 || c.DefaultAdapter != "" {
 			return errors.New("invalid connection record")
 		}
 	case "reconcile":
-		if c.AssignmentID != "" || c.Epoch != 0 || c.Sequence != 0 || c.EventID != "" || len(c.Assignments) > 10000 || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 {
+		if c.AssignmentID != "" || c.Epoch != 0 || c.Sequence != 0 || c.EventID != "" || len(c.Assignments) > 10000 || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 || c.DefaultAdapter != "" {
 			return errors.New("invalid reconciliation")
 		}
 		seen := map[string]bool{}
@@ -81,12 +90,12 @@ func (c Control) Validate() error {
 		}
 	case "cancel", "event_ack", "terminal_ack", "retire":
 		if c.Type == "retire" {
-			if c.AssignmentID == "" || c.Sequence != 0 || c.EventID != "" || len(c.Assignments) != 0 || c.DefaultWorkspace != "" || c.Platform != "" {
+			if c.AssignmentID == "" || c.Sequence != 0 || c.EventID != "" || len(c.Assignments) != 0 || c.DefaultWorkspace != "" || c.Platform != "" || c.DefaultAdapter != "" {
 				return errors.New("invalid retirement record")
 			}
 			break
 		}
-		if c.AssignmentID == "" || len(c.Assignments) != 0 || c.DefaultWorkspace != "" || c.Platform != "" {
+		if c.AssignmentID == "" || len(c.Assignments) != 0 || c.DefaultWorkspace != "" || c.Platform != "" || c.DefaultAdapter != "" {
 			return errors.New("missing assignment identity")
 		}
 		if c.Type == "cancel" && (c.Sequence != 0 || c.EventID != "") {

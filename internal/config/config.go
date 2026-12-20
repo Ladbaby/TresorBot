@@ -77,6 +77,11 @@ type Config struct {
 	PiCLIPath           string   `yaml:"pi_cli_path"`
 	PiPath              string   `yaml:"pi_path"`
 	DefaultWorkspace    string   `yaml:"default_workspace"`
+	// DefaultAdapter is the agent this Earth runs when the bot elected none. A
+	// bot has no agent runtime of its own by default, so work that lands on an
+	// Earth without one still needs an adapter to run. Empty means this Earth
+	// offers no fallback and such work fails with a message naming both sides.
+	DefaultAdapter      string   `yaml:"default_adapter"`
 	UIDisabled          bool     `yaml:"ui_disabled"`
 	PiTools             []string `yaml:"pi_tools"`
 	IntegrationToken    string   `yaml:"integration_token"`
@@ -304,6 +309,20 @@ func Load(path, role string) (Config, error) {
 		}
 		if strings.ContainsAny(c.DefaultWorkspace, "\r\n\x00") || len(c.DefaultWorkspace) > 4096 {
 			return Config{}, fmt.Errorf("invalid default_workspace")
+		}
+		// A default adapter that is not a slug could never match an installed
+		// adapter's name, so it is refused here rather than at the first task that
+		// needed it.
+		if c.DefaultAdapter != "" {
+			if len(c.DefaultAdapter) > 64 {
+				return Config{}, fmt.Errorf("invalid default_adapter")
+			}
+			for i, ch := range c.DefaultAdapter {
+				ok := ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || (ch == '-' || ch == '_') && i > 0
+				if !ok {
+					return Config{}, fmt.Errorf("default_adapter must be a lowercase slug such as pi")
+				}
+			}
 		}
 		c.DefaultWorkspace, err = EarthWorkspace(c.DefaultWorkspace)
 		if err != nil {
