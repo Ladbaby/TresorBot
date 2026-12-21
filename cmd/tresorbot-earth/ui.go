@@ -29,7 +29,14 @@ func (s *settingsState) uiOptions(path string) earthui.Options {
 			s.mu.RLock()
 			connected, state := s.connected, s.connection
 			s.mu.RUnlock()
-			out := map[string]any{"earth_id": c.RunnerID, "connected": connected, "connection": state, "default_workspace": s.workspace()}
+			// sun_url, hostname and paired are what the Connect to Sun form prefills
+			// from. The runner token is never reported: it is the one value an
+			// operator should not be able to read back out of a page.
+			hostname, _ := os.Hostname()
+			out := map[string]any{"earth_id": c.RunnerID, "connected": connected, "connection": state, "default_workspace": s.workspace(), "hostname": hostname, "paired": c.ValidateEarthRuntime() == nil}
+			if c.SunURL != "" {
+				out["sun_url"] = c.SunURL
+			}
 			if dir, err := config.AgentsDir(); err == nil {
 				out["agents_dir"] = dir
 				out["adapters"] = installedAdapters(dir)

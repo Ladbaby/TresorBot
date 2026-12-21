@@ -1,6 +1,7 @@
 package earthui
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"embed"
@@ -43,10 +44,23 @@ type Options struct {
 	Status           func() any
 	Load             func() (Settings, string, error)
 	Save             func(Settings, string) (string, error)
+	// Pair registers this Earth with a Sun. The callback owns the network and
+	// file work; the UI only carries the typed values and shows the outcome.
+	Pair func(ctx context.Context, req PairRequest) (any, error)
+}
+
+// PairRequest is what the operator types to connect this Earth to a Sun.
+type PairRequest struct {
+	SunURL        string `json:"sun_url"`
+	AdminPassword string `json:"admin_password"`
+	// EarthName is how this Earth appears in Sun's list. Empty means the machine
+	// hostname, so most operators never need to fill it in.
+	EarthName string `json:"earth_name"`
 }
 
 // New returns the Earth minimal UI and API handler. API routes are /api/auth/status,
-// /api/auth/login, /api/auth/logout, /api/status, and GET/PUT /api/settings.
+// /api/auth/login, /api/auth/logout, /api/status, GET/PUT /api/settings, and
+// POST /api/pair.
 func New(opts Options) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/auth/status", func(w http.ResponseWriter, r *http.Request) {
@@ -141,6 +155,28 @@ func New(opts Options) http.Handler {
 			return
 		}
 		writeJSON(w, map[string]string{"revision": rev})
+	})))
+	// Pairing runs behind protect, so the CSRF check and the session check apply
+	// exactly as they do to a settings write: an unauthenticated page cannot make
+	// this Earth hand its credential to someone else's Sun.
+	mux.Handle("POST /api/pair", protect(opts, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var in PairRequest
+		if decode(r, &in) != nil {
+			http.Error(w, "invalid request", 400)
+			return
+		}
+		if opts.Pair == nil {
+			http.Error(w, "pairing is unavailable in this build", 503)
+			return
+		}
+		out, err := opts.Pair(r.Context(), in)
+		if err != nil {
+			// Every failure here is something the operator can fix, so the sentence
+			// goes back as typed rather than as a 500 that reads like an Earth bug.
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		writeJSON(w, out)
 	})))
 	web, _ := fs.Sub(assets, "web")
 	mux.Handle("/", http.FileServer(http.FS(web)))

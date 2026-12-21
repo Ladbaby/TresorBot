@@ -8,13 +8,16 @@ import (
 	"log"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tresorbot/internal/api"
 	"tresorbot/internal/bottools"
+	"tresorbot/internal/bridge"
 	"tresorbot/internal/config"
 	"tresorbot/internal/directchat"
 	"tresorbot/internal/environments"
+	"tresorbot/internal/gateway"
 	"tresorbot/internal/memory"
 	"tresorbot/internal/ownerauth"
 	"tresorbot/internal/runnertransport"
@@ -33,11 +36,27 @@ type Application struct {
 	sessions     *ownerauth.Store
 	hub          *runnertransport.Hub
 	dispatch     *dispatchLoop
-	localchat    *localChat
 	followups    *followUpPump
 	environments *environments.Manager
-	closeOnce    sync.Once
-	closeErr     error
+
+	// mu guards the pairing-swappable pieces and the current config snapshot.
+	// The Connect Tresor and Connect to Sun forms replace these while Sun runs,
+	// so every consumer reads them under this lock instead of capturing copies.
+	mu        sync.RWMutex
+	cfg       config.Config
+	localchat *localChat
+	// bridgeService is the handler mounted at /integration/; nil means no
+	// integration is configured (404) rather than no route (404 from the mux).
+	bridgeService atomic.Pointer[bridge.Service]
+	// registry is the current active gateway registry, consulted by cleanup.
+	registry atomic.Pointer[gateway.Registry]
+	// tresorClient and tresorPipeline are the current gateway admin client and
+	// bridge pipeline, read by the dashboard's Make reachable action.
+	tresorClient   atomic.Pointer[tresor.Client]
+	tresorPipeline atomic.Value // string
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func Open(c config.Config) (*Application, error) {
@@ -102,7 +121,7 @@ func Open(c config.Config) (*Application, error) {
 	// bottools is replaced by newTools() once environments are open, because the
 	// bridge needs the Application it belongs to. It is set here so any path that
 	// runs before that point still has a working handler.
-	app := &Application{store: s, memory: m, sessions: sessions, bottools: bottools.New(s, m)}
+	app := &Application{store: s, memory: m, sessions: sessions, bottools: bottools.New(s, m), cfg: c}
 	registry, service, err := app.integration(c)
 	if err != nil {
 		sessions.Close()
@@ -110,14 +129,23 @@ func Open(c config.Config) (*Application, error) {
 		s.Close()
 		return nil, err
 	}
-	var cleanup func(context.Context) error
+	// Registered through pointers so pairing can swap them while Sun runs. The
+	// cleanup closure resolves the registry at call time for the same reason.
 	if registry != nil {
-		cleanup = registry.Cleanup
+		app.registry.Store(registry)
+	}
+	if service != nil {
+		app.bridgeService.Store(service)
 	}
 	app.hub = runnertransport.New(runnertransport.Options{Store: s, Reconciler: reconcileStore{s}, Changed: func() { app.dispatch.Wake() }, Disconnected: func(id string) { app.dispatch.Wake() }})
 	app.dispatch = newDispatchLoop(s, app.hub, func(ctx context.Context, a store.Assignment) error {
 		return app.hub.Cancel(ctx, a.RunnerID, a.ID, a.Epoch)
-	}, cleanup)
+	}, func(ctx context.Context) error {
+		if r := app.registry.Load(); r != nil {
+			return r.Cleanup(ctx)
+		}
+		return nil
+	})
 	// Inputs come up after the store, recovery and the dispatcher, because intake
 	// admits tasks and the reply pump reads settled ones. A failure here is logged
 	// and the subsystem stays off: a missing node binary or a broken input
@@ -136,7 +164,7 @@ func Open(c config.Config) (*Application, error) {
 			// Everything that can produce work must know chat is Sun's to answer:
 			// the dispatcher so it does not hand the turn to a runner, and the
 			// admission path so a new message wakes the worker immediately.
-			app.dispatch.handlesLocally = func(string) bool { return true }
+			app.dispatch.setLocalChat(true)
 			app.dispatch.Wake()
 		}
 	}
@@ -146,9 +174,7 @@ func Open(c config.Config) (*Application, error) {
 	// user experiences as the bot being slow to start typing.
 	wakeAll := func() {
 		app.dispatch.Wake()
-		if app.localchat != nil {
-			app.localchat.Wake()
-		}
+		app.wakeChat()
 	}
 	app.environments, err = environments.Open(environments.OptionsFromConfig(c, s, wakeAll))
 	if err != nil {
@@ -169,13 +195,13 @@ func Open(c config.Config) (*Application, error) {
 	// gateway is contacted: no bot tool may change routing, because that would let a
 	// bot widen its own reach. When Tresor is not on this machine the dashboard says
 	// so plainly instead of offering an action that cannot work.
-	tresorAdmin, tresorPipeline := app.tresorAdmin(c)
+	app.refreshTresorAdmin(c)
 
-	h := api.New(s, m, api.Options{OwnerAuth: sessions, AdminPassword: c.AdminPassword, BindAddr: c.BindAddr, MemoryRoot: c.MemoryRoot, RunnerStatus: app.hub.Status, RunnerChanged: app.hub.Invalidate, TasksChanged: app.dispatch.Wake, Environments: app.environments, EnvironmentsDir: environmentDir(c), Tresor: tresorAdmin, TresorPipeline: tresorPipeline})
+	h := api.New(s, m, api.Options{OwnerAuth: sessions, AdminPassword: c.AdminPassword, BindAddr: c.BindAddr, MemoryRoot: c.MemoryRoot, RunnerStatus: app.hub.Status, RunnerChanged: app.hub.Invalidate, TasksChanged: app.dispatch.Wake, Environments: app.environments, EnvironmentsDir: environmentDir(c), Tresor: app.tresorAdminGetter(), Pairing: app, PairingState: app.PairingState})
 	mux := http.NewServeMux()
-	if service != nil {
-		mux.Handle("/integration/", service)
-	}
+	// Mounted unconditionally so a pair made after startup is reachable without a
+	// restart; no integration configured answers 404 not_configured.
+	mux.Handle("/integration/", app.integrationHandler())
 	if app.environments != nil {
 		mux.Handle(environments.IngressPrefix, app.environments.Ingress)
 	}
@@ -189,6 +215,32 @@ func Open(c config.Config) (*Application, error) {
 		app.environments.Start(context.Background())
 	}
 	return app, nil
+}
+
+// wakeChat nudges the current chat worker, if any.
+func (a *Application) wakeChat() {
+	a.mu.RLock()
+	l := a.localchat
+	a.mu.RUnlock()
+	if l != nil {
+		l.Wake()
+	}
+}
+
+// integrationHandler serves the current integration service, or 404 when none
+// is configured. The pointer read per request is what makes a pairing that
+// happens after startup take effect.
+func (a *Application) integrationHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s := a.bridgeService.Load()
+		if s == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_configured","message":"not_configured","retryable":false}}`))
+			return
+		}
+		s.ServeHTTP(w, r)
+	})
 }
 
 // IngressHandler serves only the webhook ingress prefix, for the optional
@@ -211,33 +263,70 @@ func (a *Application) IngressHandler() http.Handler {
 // Everything here is optional. A Sun without Tresor beside it is a working system
 // whose bots are routed by hand, so an unreachable gateway disables one dashboard
 // button rather than failing to start.
-func (a *Application) tresorAdmin(c config.Config) (api.TresorAdmin, string) {
-	path := c.TresorConfigPath
-	if path == "" {
-		path = tresor.DefaultConfigPath
-	}
-	cfg, err := tresor.ConfigFromFile(path)
-	if err != nil {
-		log.Printf("Tresor routing cannot be managed from the dashboard: %v", err)
-		return nil, ""
+//
+// Two sources are consulted in order: the values the Connect Tresor form stored
+// (gateway_url + tresor_admin_password), then Tresor's own config file beside
+// Sun, which is how deployments predating the form were wired. The result is
+// stored on the Application so the dashboard always uses the current pair.
+func (a *Application) refreshTresorAdmin(c config.Config) {
+	a.mu.Lock()
+	a.cfg = c
+	a.mu.Unlock()
+	a.tresorClient.Store(nil)
+	a.tresorPipeline.Store("")
+	var cfg tresor.Config
+	if c.GatewayURL != "" && c.TresorAdminPassword != "" {
+		cfg = tresor.Config{BaseURL: c.GatewayURL, AdminPassword: c.TresorAdminPassword}
+	} else {
+		path := c.TresorConfigPath
+		if path == "" {
+			path = tresor.DefaultConfigPath
+		}
+		fromFile, err := tresor.ConfigFromFile(path)
+		if err != nil {
+			log.Printf("Tresor routing cannot be managed from the dashboard: %v", err)
+			return
+		}
+		cfg = fromFile
 	}
 	client, err := tresor.New(cfg)
 	if err != nil {
 		log.Printf("Tresor routing cannot be managed from the dashboard: %v", err)
-		return nil, ""
+		return
 	}
-	// The bridge calls Sun at its own bind address, which is where Tresor must send
-	// the request back to.
-	sunURL := "http://" + c.BindAddr
-	pipeline, err := tresor.PipelineJSON(sunURL, c.IntegrationToken, c.GatewayControlToken)
+	a.tresorClient.Store(client)
+	// The pipeline is only worth building when Sun actually has an access token and
+	// a control token: without them there is nothing for a created rule to call, so
+	// this is not a problem worth logging on a Sun that was never paired.
+	if isPlaceholderToken(c.IntegrationToken) || isPlaceholderToken(c.GatewayControlToken) {
+		return
+	}
+	pipeline, err := tresor.PipelineJSON(sunPublicURL(c), c.IntegrationToken, c.GatewayControlToken)
 	if err != nil {
 		// A rule can still be updated without a pipeline, so this only blocks creating
 		// one from scratch; the client is still worth having.
 		log.Printf("Tresor cannot create a routing rule for you: %v", err)
-		return client, ""
+		return
 	}
-	return client, pipeline
+	a.tresorPipeline.Store(pipeline)
 }
+
+// tresorAdminGetter returns the current admin client and pipeline as a getter so
+// the dashboard reads the values in force at click time, not at startup.
+func (a *Application) tresorAdminGetter() func() (api.TresorAdmin, string) {
+	return func() (api.TresorAdmin, string) {
+		var out api.TresorAdmin
+		if c := a.tresorClient.Load(); c != nil {
+			out = c
+		}
+		pipeline, _ := a.tresorPipeline.Load().(string)
+		return out, pipeline
+	}
+}
+
+// sunPublicURL is where Tresor should call Sun, decided in one place so the
+// dashboard's pairing form and the routing rule cannot disagree.
+func sunPublicURL(c config.Config) string { return sunBindURL(c) }
 
 // directChatConfig decides whether Sun can answer a chat itself.
 //
@@ -269,7 +358,13 @@ func (a *Application) Close() error {
 		// is in the same position, and stops after the inputs so it cannot admit a
 		// turn against an intake that is already shut.
 		a.followups.Close()
-		a.localchat.Close()
+		a.mu.Lock()
+		chat := a.localchat
+		a.localchat = nil
+		a.mu.Unlock()
+		if chat != nil {
+			chat.Close()
+		}
 		a.dispatch.Close()
 		a.closeErr = errors.Join(environmentsErr, hubErr, a.sessions.Close(), a.memory.Close(), a.store.Close())
 	})

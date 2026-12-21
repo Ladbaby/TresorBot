@@ -18,7 +18,7 @@ Define fleet of bots each with dedicated memory, that mimic you to implement the
 
 ## Start
 
-You need a running Tresor, and **Node.js + Pi Agent** on each Earth machine. 
+You need a running [Tresor gateway](https://github.com/Ladbaby/Tresor). 
 
 ### Install prebuilt binaries
 
@@ -65,10 +65,10 @@ If you used an installer, edit its configs under `~/.config/tresorbot` and use t
 
 Else, for a source build, follow these steps:
 
-1. Copy `sun.example.yaml` to `sun.yaml` and choose a password and two different tokens.
+1. Copy `sun.example.yaml` to `sun.yaml`, and set at least the admin password.
 2. Start Sun: `./tresorbot-sun --config sun.yaml`.
-3. Open **http://127.0.0.1:11520**. In **Earths**, create an Earth entry and issue its credential.
-4. Copy `earth.example.yaml` to `earth.yaml`. Fill in the Earth ID/token.
+3. Open **http://127.0.0.1:11520**, go to **Settings**, and use the **Connect Tresor** card. See [Connect Tresor](#connect-tresor).
+4. Copy `earth.example.yaml` to `earth.yaml` and set its admin password.
 5. Install the agent you want on that Earth (only what you need):
    ```bash
    ./tresorbot-earth agent install <bundle-url> [--sha256 <digest>]
@@ -76,7 +76,8 @@ Else, for a source build, follow these steps:
    ```
    Bundles and their digests are on the [TresorBot-agents releases page](https://github.com/Ladbaby/TresorBot-agents/releases). Each adapter keeps its own settings in `~/.tresorbot/agents/<name>/config.json`.
 6. Start Earth: `./tresorbot-earth --config earth.yaml`.
-7. Earth automatically creates and uses **`~/.tresorbot/workspace`** on its machine. To change it, open Earth's local dashboard at **http://127.0.0.1:11521**. In Sun's **Bots** tab, create `bot/personal`, select the Earth, and choose the adapter you installed.
+7. Open Earth's own dashboard at **http://127.0.0.1:11521** and use the **Connect to Sun** card.
+8. Earth automatically creates and uses **`~/.tresorbot/workspace`** on its machine. To change it, use Earth's dashboard at **http://127.0.0.1:11521**. In Sun's **Bots** tab, create `bot/personal`, select the Earth, and choose the adapter you installed.
 
 
 ### Run as user-space systemd services (Linux)
@@ -162,17 +163,15 @@ If Node is installed through nvm, add the directory containing `node` to the uni
 
 ## Connect Tresor
 
-Create a Tresor alias named `bot/personal` for routing chat to the bot (other bots need their own aliases too).
-This selects the bot, **not** Pi's inference model.
-Earth starts normal local Pi in the bot's workspace, using its existing settings, model selection, credentials, extensions, skills and context.
+The dashboard does this for you: **Settings → Connect Tresor** asks for Tresor's address and admin password, and does everything in this section, live, without a restart.
 
-With Tresor running, install the bridge from the sibling plugin repository:
+If you prefer to write the configuration yourself, the same thing can still be done by hand. Sun's side is the `integration_token`, `gateway_control_token` and `gateway_url` keys in `sun.yaml`. On Tresor's side, install the bridge from the sibling plugin repository:
 
 ```sh
 tresor plugin install ../Tresor-plugins/tresorbot-bridge --config config.yaml
 ```
 
-Add a rule to Tresor's `rules` list. Replace both token placeholders with the values in `sun.yaml`.
+and add a rule to Tresor's `rules` list, replacing both token placeholders with the values in `sun.yaml`:
 
 ```yaml
 - id: bot-chat
@@ -189,7 +188,7 @@ Add a rule to Tresor's `rules` list. Replace both token placeholders with the va
         control_token: replace-with-control-token
 ```
 
-Restart Tresor after editing its YAML.
+A hand-edited rule needs a Tresor restart.
 
 In your chat client, select `bot/personal` through Tresor. Text messages and supplied chat history are supported; client-provided tools, images and extra request options are not currently supported. Replies arrive when the bot finishes, rather than token by token.
 

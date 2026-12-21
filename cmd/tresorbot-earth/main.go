@@ -113,13 +113,21 @@ func run(a []string) error {
 		return fmt.Errorf("tool gateway: %w", e)
 	}
 	defer gateway.Close()
-	settings := &settingsState{cfg: cfg, connection: "disconnected", adapters: pool, tools: gateway}
-	client, e := earth.New(earth.Options{SunURL: cfg.SunURL, RunnerID: cfg.RunnerID, Token: cfg.RunnerToken, Journal: journal, Executor: settings, DefaultWorkspace: settings.workspace, ConnectionChanged: settings.connectionChanged, ValidateRuntime: settings.validateRuntime, Adapters: settings.advertisedAdapters, DefaultAdapter: settings.defaultAdapter, Logf: log.Printf})
+	settings := &settingsState{cfg: cfg, connection: "disconnected", adapters: pool, tools: gateway, enrolled: make(chan struct{}, 1)}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	// The setup page comes up before any Sun connection, because pairing is done
+	// through it. A headless Earth is the other way round: it has nobody to type
+	// into a page, so an incomplete configuration is a startup error.
 	results := make(chan error, 2)
 	var server *http.Server
 	if !cfg.UIDisabled {
+		if e := cfg.ValidateEarthRuntime(); e != nil {
+			// Reported on the page, not fatal: this is exactly the state an operator
+			// is in before pairing.
+			settings.connectionChanged(false, e.Error())
+		}
 		sessions, err := ownerauth.Open(filepath.Join(cfg.StateDir, "earth-owner.db"), cfg.AdminPassword)
 		if err != nil {
 			return err
@@ -127,6 +135,9 @@ func run(a []string) error {
 		defer sessions.Close()
 		opts := settings.uiOptions(*p)
 		opts.Auth = sessions
+		opts.Pair = func(ctx context.Context, req earthui.PairRequest) (any, error) {
+			return settings.pairEarth(ctx, *p, req)
+		}
 		listener, err := net.Listen("tcp", cfg.BindAddr)
 		if err != nil {
 			return err
@@ -145,43 +156,117 @@ func run(a []string) error {
 			defer stop()
 			_ = server.Shutdown(shutdown)
 		}()
+	} else if e := cfg.ValidateEarthRuntime(); e != nil {
+		return e
 	}
-	if e != nil {
-		if cfg.UIDisabled {
-			return e
-		}
-		settings.connectionChanged(false, "Earth enrollment incomplete; configure sun_url, runner_id and runner_token in earth.yaml and restart")
-		select {
-		case <-ctx.Done():
-			return nil
-		case err := <-results:
-			return err
-		}
-	}
-	settings.mu.Lock()
-	settings.client = client
-	settings.mu.Unlock()
-	clientDone := make(chan struct{})
+
+	// One runner loop instead of one connection: pairing can write new credentials
+	// while the process runs, so the connection is rebuilt whenever the current
+	// ones stop working or a new pairing arrives.
+	runnerDone := make(chan struct{})
 	go func() {
-		defer close(clientDone)
-		err := client.Run(ctx)
-		if err != nil && !cfg.UIDisabled {
-			settings.connectionChanged(false, err.Error())
-			<-ctx.Done()
-		}
-		results <- err
+		defer close(runnerDone)
+		runRunner(ctx, settings, journal)
 	}()
+
 	select {
 	case <-ctx.Done():
 		e = nil
 	case e = <-results:
 	}
 	cancel()
-	<-clientDone
+	<-runnerDone
 	if errors.Is(e, context.Canceled) {
 		return nil
 	}
 	return e
+}
+
+// runRunner keeps this Earth connected for as long as it has credentials.
+//
+// It is a loop rather than a single connection because pairing happens while the
+// process is already running: a new Sun address, runner id or token has to take
+// effect without an operator restarting the service. Between attempts it waits
+// for either a new pairing or a short backoff, so a revoked credential is not
+// retried in a tight loop.
+func runRunner(ctx context.Context, settings *settingsState, journal *earthjournal.Journal) {
+	for ctx.Err() == nil {
+		c := settings.snapshot()
+		if err := c.ValidateEarthRuntime(); err != nil {
+			// Unpaired: wait for the setup page to finish pairing.
+			if !waitForEnrollment(ctx, settings) {
+				return
+			}
+			continue
+		}
+		client, err := earth.New(earth.Options{SunURL: c.SunURL, RunnerID: c.RunnerID, Token: c.RunnerToken, Journal: journal, Executor: settings, DefaultWorkspace: settings.workspace, ConnectionChanged: settings.connectionChanged, ValidateRuntime: settings.validateRuntime, Adapters: settings.advertisedAdapters, DefaultAdapter: settings.defaultAdapter, Logf: log.Printf})
+		if err != nil {
+			log.Printf("Earth cannot connect: %v", err)
+			settings.connectionChanged(false, err.Error())
+			if !waitOrBackoff(ctx, settings) {
+				return
+			}
+			continue
+		}
+		settings.setClient(client)
+		// A pairing that lands mid-run stops the current connection so the loop
+		// rebuilds it with the new credentials; RefreshSettings on the old client
+		// would just retry the old ones.
+		runCtx, stopRun := context.WithCancel(ctx)
+		paired := make(chan struct{})
+		go func() {
+			select {
+			case <-settings.enrolledCh():
+				close(paired)
+				stopRun()
+			case <-runCtx.Done():
+			}
+		}()
+		err = client.Run(runCtx)
+		stopRun()
+		settings.setClient(nil)
+		if ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-paired:
+			// A new pairing arrived: rebuild at once with the new credentials.
+			continue
+		default:
+		}
+		if err != nil {
+			log.Printf("Earth lost its Sun connection: %v", err)
+			settings.connectionChanged(false, err.Error())
+		}
+		if !waitOrBackoff(ctx, settings) {
+			return
+		}
+	}
+}
+
+// waitForEnrollment blocks until a pairing arrives or Earth is shut down.
+func waitForEnrollment(ctx context.Context, settings *settingsState) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case <-settings.enrolledCh():
+		return true
+	}
+}
+
+// waitOrBackoff waits a few seconds before reconnecting, but wakes at once when
+// a new pairing arrives so the operator does not wait out the delay.
+func waitOrBackoff(ctx context.Context, settings *settingsState) bool {
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-settings.enrolledCh():
+		return true
+	case <-timer.C:
+		return true
+	}
 }
 
 // journalCapacity sizes the durable assignment journal. A wide fleet can have

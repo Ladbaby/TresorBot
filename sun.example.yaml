@@ -4,9 +4,16 @@ db_path: "./sun.db"
 memory_root: "./memory"
 admin_password: "replace-with-your-owner-password"
 
+# The bridge and chat settings below are filled in by the dashboard's Connect Tresor form (Settings -> Connect Tresor), which configures Sun and Tresor together.
 integration_token: "replace-with-service-token"
 gateway_control_token: "replace-with-control-token"
 gateway_url: "http://127.0.0.1:11510"
+
+# Tresor's admin password, stored when you connect from the dashboard so later dashboard actions still work after a restart. Keep sun.yaml private.
+# tresor_admin_password: "your-tresor-admin-password"
+
+# The address Tresor should call Sun at, when Sun listens on a wildcard address or Tresor is on another machine. Leave it out on a loopback single-machine setup.
+# sun_public_url: "https://sun.example.com"
 
 # Where Sun sends a chat message when it answers one itself, and the key it uses.
 # This is Tresor's HTTP root and an ordinary proxy key: Sun is acting as a chat
@@ -27,4 +34,3 @@ gateway_url: "http://127.0.0.1:11510"
 #   ingress_addr: "127.0.0.1:11522"
 #   # Queued events per bot before an upstream is told to retry.
 #   max_pending_per_bot: 100
-

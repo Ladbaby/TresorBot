@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"github.com/google/uuid"
 	"gopkg.in/yaml.v3"
 	"os"
 	"path/filepath"
@@ -23,8 +24,14 @@ func FileRevision(path string) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// UpdateEarthSettings preserves enrollment and unknown/commented YAML content.
-func UpdateEarthSettings(path, revision string, fields map[string]string) (Config, string, error) {
+// fieldCheck validates one key/value before it is written, and may normalize
+// the value. nil accepts the value as it is.
+type fieldCheck func(key, value string) (string, error)
+
+// updateSettingsFile rewrites the allowed scalar keys of a YAML config in
+// place, preserving comments and unknown keys, then validates the result by
+// loading it as role before atomically replacing the file.
+func updateSettingsFile(path, role, revision string, fields map[string]string, allow map[string]fieldCheck) (Config, string, error) {
 	configWriteMu.Lock()
 	defer configWriteMu.Unlock()
 	b, err := os.ReadFile(path)
@@ -44,39 +51,17 @@ func UpdateEarthSettings(path, revision string, fields map[string]string) (Confi
 	}
 	mapping := doc.Content[0]
 	for key, value := range fields {
-		switch key {
-		case "default_workspace", "default_adapter", "agents_dir", "node_path", "pi_path", "pi_cli_path":
-		default:
-			return Config{}, "", errors.New("unsupported Earth setting")
+		check, ok := allow[key]
+		if !ok {
+			return Config{}, "", errors.New("unsupported setting")
 		}
 		if strings.ContainsAny(value, "\r\n\x00") {
 			return Config{}, "", errors.New("invalid setting value")
 		}
-		if key == "default_workspace" && value != "" {
-			resolved, err := EarthWorkspace(value)
+		if check != nil {
+			value, err = check(key, value)
 			if err != nil {
 				return Config{}, "", err
-			}
-			fallback, err := EarthWorkspace("")
-			if err != nil {
-				return Config{}, "", err
-			}
-			info, e := os.Stat(resolved)
-			if !filepath.IsAbs(resolved) || (filepath.Clean(resolved) != filepath.Clean(fallback) && (e != nil || !info.IsDir())) {
-				return Config{}, "", errors.New("default workspace must be an existing absolute directory on Earth")
-			}
-		}
-		if key == "default_adapter" && value != "" {
-			// The value is a file-name slug that has to match an installed adapter,
-			// so a typo is refused here instead of surfacing later as a bot task
-			// that cannot run.
-			if len(value) > 64 {
-				return Config{}, "", errors.New("default adapter must be a lowercase slug such as pi")
-			}
-			for i, ch := range value {
-				if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || (ch == '-' || ch == '_') && i > 0) {
-					return Config{}, "", errors.New("default adapter must be a lowercase slug such as pi")
-				}
 			}
 		}
 		found := false
@@ -97,7 +82,7 @@ func UpdateEarthSettings(path, revision string, fields map[string]string) (Confi
 	if err != nil {
 		return Config{}, "", err
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".earth-settings-*.yaml")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tresorbot-settings-*.yaml")
 	if err != nil {
 		return Config{}, "", err
 	}
@@ -114,10 +99,11 @@ func UpdateEarthSettings(path, revision string, fields map[string]string) (Confi
 	if err = tmp.Close(); err != nil {
 		return Config{}, "", err
 	}
-	cfg, err := Load(name, "earth")
+	cfg, err := Load(name, role)
 	if err != nil {
 		return Config{}, "", err
 	}
+	cfg.ConfigPath = path
 
 	// Catch external modifications during validation as well as stale browser drafts.
 	current, err := FileRevision(path)
@@ -127,12 +113,111 @@ func UpdateEarthSettings(path, revision string, fields map[string]string) (Confi
 	if current != revision {
 		return Config{}, "", ErrConfigConflict
 	}
-	if err = cfg.EnsureEarthWorkspace(); err != nil {
-		return Config{}, "", err
+	if role == "earth" {
+		if err = cfg.EnsureEarthWorkspace(); err != nil {
+			return Config{}, "", err
+		}
 	}
 	if err = os.Rename(name, path); err != nil {
 		return Config{}, "", err
 	}
 	next := sha256.Sum256(out)
 	return cfg, hex.EncodeToString(next[:]), nil
+}
+
+// UpdateEarthSettings preserves enrollment and unknown/commented YAML content.
+func UpdateEarthSettings(path, revision string, fields map[string]string) (Config, string, error) {
+	allow := map[string]fieldCheck{
+		"default_workspace": earthWorkspaceCheck,
+		"default_adapter":   earthAdapterCheck,
+		"agents_dir":        nil,
+		"node_path":         nil,
+		"pi_path":           nil,
+		"pi_cli_path":       nil,
+	}
+	return updateSettingsFile(path, "earth", revision, fields, allow)
+}
+
+// UpdateEarthEnrollment writes the three keys that connect this Earth to Sun.
+// They are kept out of UpdateEarthSettings on purpose: the ordinary settings
+// form must never be able to change which Sun this machine trusts.
+func UpdateEarthEnrollment(path, revision string, fields map[string]string) (Config, string, error) {
+	allow := map[string]fieldCheck{
+		"sun_url":      earthSunURLCheck,
+		"runner_id":    earthRunnerIDCheck,
+		"runner_token": nil,
+	}
+	return updateSettingsFile(path, "earth", revision, fields, allow)
+}
+
+// UpdateSunSettings writes the gateway keys that pairing with Tresor fills in.
+// Comments and unrelated keys survive; the file is validated as a Sun config
+// before it replaces sun.yaml.
+func UpdateSunSettings(path, revision string, fields map[string]string) (Config, string, error) {
+	allow := map[string]fieldCheck{
+		"gateway_url":           nil,
+		"integration_token":     nil,
+		"gateway_control_token": nil,
+		"chat_url":              nil,
+		"chat_api_key":          nil,
+		"tresor_admin_password": nil,
+		"tresor_config_path":    nil,
+		"sun_public_url":        nil,
+	}
+	return updateSettingsFile(path, "sun", revision, fields, allow)
+}
+
+func earthWorkspaceCheck(_, value string) (string, error) {
+	if value == "" {
+		return value, nil
+	}
+	resolved, err := EarthWorkspace(value)
+	if err != nil {
+		return "", err
+	}
+	fallback, err := EarthWorkspace("")
+	if err != nil {
+		return "", err
+	}
+	info, e := os.Stat(resolved)
+	if !filepath.IsAbs(resolved) || (filepath.Clean(resolved) != filepath.Clean(fallback) && (e != nil || !info.IsDir())) {
+		return "", errors.New("default workspace must be an existing absolute directory on Earth")
+	}
+	return value, nil
+}
+
+// earthAdapterCheck rejects a value that could never match an installed adapter,
+// so a typo is caught here instead of surfacing later as a task that cannot run.
+func earthAdapterCheck(_, value string) (string, error) {
+	if value == "" {
+		return value, nil
+	}
+	if len(value) > 64 {
+		return "", errors.New("default adapter must be a lowercase slug such as pi")
+	}
+	for i, ch := range value {
+		if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || (ch == '-' || ch == '_') && i > 0) {
+			return "", errors.New("default adapter must be a lowercase slug such as pi")
+		}
+	}
+	return value, nil
+}
+
+func earthSunURLCheck(_, value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "", errors.New("Sun URL is required")
+	}
+	if _, err := CheckEarthSunURL(value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+func earthRunnerIDCheck(_, value string) (string, error) {
+	value = strings.TrimSpace(value)
+	if _, err := uuid.Parse(value); err != nil {
+		return "", errors.New("earth config requires a UUID runner_id")
+	}
+	return value, nil
 }

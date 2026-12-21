@@ -29,6 +29,19 @@ type settingsState struct {
 	adapters *agents.Pool
 	// tools is the one loopback gateway for this Earth.
 	tools *earthexec.ToolGateway
+	// enrolled is nudged when a pairing wrote new Sun credentials, so the runner
+	// loop drops its current connection and starts one with the new credentials.
+	enrolled chan struct{}
+}
+
+// enrolledCh is the channel the runner loop waits on between attempts.
+func (s *settingsState) enrolledCh() <-chan struct{} { return s.enrolled }
+
+// setClient records the current Earth client so a settings save can nudge it.
+func (s *settingsState) setClient(c *earth.Client) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.client = c
 }
 
 func (s *settingsState) snapshot() config.Config { s.mu.RLock(); defer s.mu.RUnlock(); return s.cfg }
@@ -51,6 +64,7 @@ func (s *settingsState) workspace() string {
 	}
 	return c.DefaultWorkspace
 }
+
 // defaultAdapter is the adapter this Earth runs when the bot elected none. It
 // is reported at hello so Sun can fill it in at claim time, and it is only
 // offered when an adapter with that name is actually installed: advertising one

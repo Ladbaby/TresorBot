@@ -1940,7 +1940,120 @@ async function tabSettings() {
     }, 'btn-primary');
     body.append(streaming);
 
+    body.append(await tresorCard());
     return root;
+}
+
+// tresorCard is the one-form connection to Tresor: type the address and admin
+// password, check what will happen, pick a model for new bot names, then connect.
+// Checking writes nothing, so an operator can look before committing.
+async function tresorCard() {
+    const box = card();
+    box.append(el('h3', 'Connect Tresor'));
+    box.append(el('p', 'Tresor is the service that decides which model answers a chat. Connecting sets up both sides: Sun is given the Tresor address and an access token, and Tresor is given a bridge back to Sun plus a routing rule for every enabled bot.', 'muted'));
+
+    let state = {};
+    try {
+        state = await req('/tresor');
+    } catch (e) { /* the form still works; it just cannot prefill */ }
+
+    if (state.configured) {
+        box.append(el('p', 'Connected to ' + (state.gateway_url || 'a gateway') + '. Connecting again keeps the tokens already in use, so addresses you have handed out keep working.', 'muted'));
+    }
+    const url = field(box, 'Tresor address', state.gateway_url || 'http://127.0.0.1:11510');
+    url.placeholder = 'http://127.0.0.1:11510';
+    const password = field(box, 'Tresor admin password', '');
+    password.type = 'password';
+    password.autocomplete = 'new-password';
+    password.placeholder = state.password_stored ? 'Saved already; type it again to connect' : '';
+    const publicURL = field(box, 'Sun address Tresor should call (leave empty to use this Sun’s own address)', state.self_url || '');
+    publicURL.placeholder = state.self_url || 'https://sun.example.com';
+    if (!state.self_url) {
+        box.append(el('p', 'This Sun listens on all addresses, so it cannot tell what address Tresor should call. Fill this in with an address Tresor can reach; a Sun on another machine needs HTTPS.', 'muted'));
+    }
+
+    const result = el('div');
+    box.append(result);
+
+    let chosen = { downstream_id: '', output_model_id: '' };
+    let chosenLabel = '';
+    let picked = false;
+
+    function renderProbe(probe) {
+        result.replaceChildren();
+        const t = probe.tresor || {};
+        const lines = [];
+        const latest = t.latest_version ? ' (newest published: ' + t.latest_version + ')' : '';
+        lines.push(t.plugin_active
+            ? 'The bridge is installed in Tresor' + (t.plugin_version ? ' (version ' + t.plugin_version + ')' : '') + latest + '. An installed bridge is kept as it is.'
+            : t.plugin_installed
+                ? 'The bridge is installed in Tresor but switched off; connecting turns it on.'
+                : 'The bridge is not installed in Tresor yet; connecting downloads the newest published version' + latest + ' and installs it.');
+        lines.push(t.bridge_rule_id
+            ? 'Tresor already has a routing rule for Sun' + (t.rule_enabled ? '.' : ', but it is switched off.')
+            : 'Tresor has no routing rule for Sun yet; connecting creates one.');
+        if ((t.routed_bots || []).length) lines.push('Already routed into Sun: ' + t.routed_bots.join(', ') + '.');
+        if ((t.missing || []).length) lines.push('Will be added to the rule: ' + t.missing.join(', ') + '.');
+        if ((t.alias_known || []).length) lines.push('Can already be picked as a model in Tresor: ' + t.alias_known.join(', ') + '.');
+        if ((t.needs_alias || []).length) lines.push('Not pickable as a model yet: ' + t.needs_alias.join(', ') + '.');
+        lines.push(probe.chat_will_be_configured
+            ? 'Sun will answer chat itself, using the API key Tresor asks for.'
+            : 'Sun will keep sending chat to an Earth.');
+        result.append(alertBox(el('div'), 'info', 'What connecting will do', lines));
+        for (const w of (probe.warnings || [])) {
+            result.append(el('p', w, 'muted'));
+        }
+
+        const models = t.models || [];
+        if (!models.length) {
+            result.append(el('p', 'Tresor has no enabled model to point bot names at, so no new model names can be created. Add a model provider in Tresor first, then check again.', 'muted'));
+            return;
+        }
+        const options = models.map(m => ({
+            value: m.downstream_id + '|' + m.output_model_id,
+            label: m.output_model_id + ' — ' + m.downstream_name,
+        }));
+        result.append(el('p', 'New bot names point at this model. Only bot names Tresor does not know yet are added; anything Tresor already knows is left alone.', 'muted'));
+        dropdown(result, 'Model for new bot names', options, picked ? chosen.downstream_id + '|' + chosen.output_model_id : options[0].value, (value) => {
+            const [downstream_id, output_model_id] = value.split('|');
+            chosen = { downstream_id, output_model_id };
+            chosenLabel = value;
+            picked = true;
+        });
+        if (!picked) {
+            chosen = { downstream_id: models[0].downstream_id, output_model_id: models[0].output_model_id };
+            chosenLabel = options[0].value;
+        }
+    }
+
+    function renderReport(report) {
+        result.replaceChildren();
+        const lines = (report.steps || []).map(s => s.detail);
+        result.append(alertBox(el('div'), report.ok ? 'info' : 'danger', report.ok ? 'Connected' : 'Connected with a problem', lines));
+        for (const w of (report.warnings || [])) {
+            result.append(el('p', w, 'muted'));
+        }
+    }
+
+    btn(box, 'Check connection', async () => {
+        const probe = await send('/tresor/probe', 'POST', { url: url.value, admin_password: password.value });
+        renderProbe(probe);
+        if (probe.public_url && !publicURL.value) publicURL.value = probe.public_url;
+    });
+
+    btn(box, 'Connect', async () => {
+        const report = await send('/tresor/connect', 'POST', {
+            url: url.value,
+            admin_password: password.value,
+            public_url: publicURL.value,
+            downstream_id: chosen.downstream_id,
+            output_model_id: chosen.output_model_id,
+        });
+        renderReport(report);
+        say(report.ok ? 'Connected to Tresor' : 'Connected with a problem');
+    }, 'btn-primary');
+
+    return box;
 }
 
 /* ============================================================

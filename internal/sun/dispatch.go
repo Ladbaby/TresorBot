@@ -18,14 +18,35 @@ type dispatchLoop struct {
 	// handlesLocally reports whether Sun will answer this bot's queued chat turn
 	// itself. Without it the dispatcher and the local worker race for the same
 	// row, and whichever wins decides whether the user's message is answered by
-	// the bot they picked or by an Earth they did not.
+	// the bot they picked or by an Earth they did not. Read under mu because
+	// pairing with Tresor can turn local chat on while Sun is running.
+	mu             sync.RWMutex
 	handlesLocally func(botID string) bool
 	wake           chan struct{}
-	cleanupWake      chan struct{}
-	cleanupDone      chan struct{}
-	cancel           context.CancelFunc
-	done             chan struct{}
-	once             sync.Once
+	cleanupWake    chan struct{}
+	cleanupDone    chan struct{}
+	cancel         context.CancelFunc
+	done           chan struct{}
+	once           sync.Once
+}
+
+// setLocalChat records whether Sun answers chat itself. Kept behind a method so
+// the dispatcher's readers never hold a stale function value.
+func (d *dispatchLoop) setLocalChat(on bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if on {
+		d.handlesLocally = func(string) bool { return true }
+	} else {
+		d.handlesLocally = nil
+	}
+}
+
+func (d *dispatchLoop) locally(botID string) bool {
+	d.mu.RLock()
+	fn := d.handlesLocally
+	d.mu.RUnlock()
+	return fn != nil && fn(botID)
 }
 
 func newDispatchLoop(s *store.Store, t scheduler.Transport, cancelAssignment func(context.Context, store.Assignment) error, cleanup ...func(context.Context) error) *dispatchLoop {
@@ -102,13 +123,9 @@ func (d *dispatchLoop) pass(ctx context.Context) {
 		return
 	}
 	s := scheduler.Scheduler{Store: d.store, Transport: d.transport}
-	if d.handlesLocally != nil {
-		if bots, berr := d.store.ListBots(); berr == nil {
-			for _, b := range bots {
-				if d.handlesLocally(b.ID) {
-					s.LocalBots = append(s.LocalBots, b.ID)
-				}
-			}
+	for _, b := range bots {
+		if d.locally(b.ID) {
+			s.LocalBots = append(s.LocalBots, b.ID)
 		}
 	}
 	// First present each available runner with the tasks it can claim: SendToEarth
@@ -135,7 +152,7 @@ func (d *dispatchLoop) pass(ctx context.Context) {
 		if !b.Enabled || b.RunnerID == "" {
 			continue
 		}
-		if d.handlesLocally != nil && d.handlesLocally(b.ID) {
+		if d.locally(b.ID) {
 			// Chat is Sun's to answer. Skipping the bot here is what stops a
 			// second, contradictory answer being produced on an Earth.
 			continue

@@ -30,7 +30,12 @@ func (a *API) registerBot(w http.ResponseWriter, r *http.Request, botID string) 
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&q)
 	}
-	if a.o.Tresor == nil {
+	var client TresorAdmin
+	var pipeline string
+	if a.o.Tresor != nil {
+		client, pipeline = a.o.Tresor()
+	}
+	if client == nil {
 		writeErr(w, 503, "Tresor was not found on this machine, so routing cannot be checked. Start Tresor beside Sun, or add the bot's alias to the TresorBot rule by hand.")
 		return
 	}
@@ -43,9 +48,9 @@ func (a *API) registerBot(w http.ResponseWriter, r *http.Request, botID string) 
 	// its config. The dashboard shows progress rather than hanging indefinitely.
 	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 	defer cancel()
-	report, err := a.o.Tresor.Register(ctx, tresor.Request{
+	report, err := client.Register(ctx, tresor.Request{
 		Alias:        bot.Alias,
-		PipelineJSON: a.o.TresorPipeline,
+		PipelineJSON: pipeline,
 		DryRun:       q.DryRun,
 	})
 	if err != nil {

@@ -46,13 +46,20 @@ func (c Config) EnsureEarthWorkspace() error {
 }
 
 // ValidateEarthRuntime checks execution-only requirements without creating state.
-// Load permits incomplete enrollment for owner configuration preparation.
+// Load permits incomplete enrollment so the local dashboard can open and the
+// operator can connect this Earth to Sun from a form instead of editing YAML.
 func (c Config) ValidateEarthRuntime() error {
 	if c.Role != "earth" {
 		return fmt.Errorf("Earth runtime requires earth configuration")
 	}
+	if strings.TrimSpace(c.SunURL) == "" {
+		return fmt.Errorf("Earth is not connected to Sun yet; open this Earth's dashboard and connect it, or set sun_url in earth.yaml")
+	}
+	if _, err := uuid.Parse(c.RunnerID); err != nil {
+		return fmt.Errorf("Earth is not connected to Sun yet; open this Earth's dashboard and connect it, or set runner_id in earth.yaml")
+	}
 	if strings.TrimSpace(c.RunnerToken) == "" {
-		return fmt.Errorf("Earth requires runner_token; issue a credential from Sun's Earth tab")
+		return fmt.Errorf("Earth is not connected to Sun yet; open this Earth's dashboard and connect it, or set runner_token in earth.yaml")
 	}
 	// Adapter settings (including the pi CLI path) live beside the installed
 	// adapter, so Earth validates only what it needs to run itself. A missing or
@@ -64,28 +71,28 @@ func (c Config) ValidateEarthRuntime() error {
 }
 
 type Config struct {
-	Role                string   `yaml:"role"`
-	BindAddr            string   `yaml:"bind_addr"`
-	DBPath              string   `yaml:"db_path"`
-	SunURL              string   `yaml:"sun_url"`
-	RunnerID            string   `yaml:"runner_id"`
-	StateDir            string   `yaml:"state_dir"`
-	MemoryRoot          string   `yaml:"memory_root"`
-	AdminPassword       string   `yaml:"admin_password"`
-	RunnerToken         string   `yaml:"runner_token"`
-	NodePath            string   `yaml:"node_path"`
-	PiCLIPath           string   `yaml:"pi_cli_path"`
-	PiPath              string   `yaml:"pi_path"`
-	DefaultWorkspace    string   `yaml:"default_workspace"`
+	Role             string `yaml:"role"`
+	BindAddr         string `yaml:"bind_addr"`
+	DBPath           string `yaml:"db_path"`
+	SunURL           string `yaml:"sun_url"`
+	RunnerID         string `yaml:"runner_id"`
+	StateDir         string `yaml:"state_dir"`
+	MemoryRoot       string `yaml:"memory_root"`
+	AdminPassword    string `yaml:"admin_password"`
+	RunnerToken      string `yaml:"runner_token"`
+	NodePath         string `yaml:"node_path"`
+	PiCLIPath        string `yaml:"pi_cli_path"`
+	PiPath           string `yaml:"pi_path"`
+	DefaultWorkspace string `yaml:"default_workspace"`
 	// DefaultAdapter is the agent this Earth runs when the bot elected none. A
 	// bot has no agent runtime of its own by default, so work that lands on an
 	// Earth without one still needs an adapter to run. Empty means this Earth
 	// offers no fallback and such work fails with a message naming both sides.
-	DefaultAdapter      string   `yaml:"default_adapter"`
-	UIDisabled          bool     `yaml:"ui_disabled"`
-	PiTools             []string `yaml:"pi_tools"`
-	IntegrationToken    string   `yaml:"integration_token"`
-	GatewayURL          string   `yaml:"gateway_url"`
+	DefaultAdapter   string   `yaml:"default_adapter"`
+	UIDisabled       bool     `yaml:"ui_disabled"`
+	PiTools          []string `yaml:"pi_tools"`
+	IntegrationToken string   `yaml:"integration_token"`
+	GatewayURL       string   `yaml:"gateway_url"`
 	// ChatURL is Tresor's HTTP root used to answer a chat message directly,
 	// the way a desktop client would. With it set, a chat turn is not dispatched
 	// to an Earth: Sun asks the model itself under the bot's alias. Leave it
@@ -93,9 +100,9 @@ type Config struct {
 	ChatURL string `yaml:"chat_url"`
 	// ChatAPIKey is a Tresor proxy key, not the integration token. It only ever
 	// authenticates ordinary chat completions.
-	ChatAPIKey string `yaml:"chat_api_key"`
-	GatewayBindingID    string   `yaml:"gateway_binding_id"` // Deprecated: accepted for old YAML; resolved IDs are never taken from this field.
-	GatewayControlToken string   `yaml:"gateway_control_token"`
+	ChatAPIKey          string `yaml:"chat_api_key"`
+	GatewayBindingID    string `yaml:"gateway_binding_id"` // Deprecated: accepted for old YAML; resolved IDs are never taken from this field.
+	GatewayControlToken string `yaml:"gateway_control_token"`
 	// TresorConfigPath is where the gateway keeps its own configuration. Sun reads
 	// two values from it so the dashboard can register bots without anyone copying
 	// an admin password around. Empty means the default location.
@@ -105,6 +112,16 @@ type Config struct {
 	// were present. They are now ignored: adapter settings live beside the
 	// adapter. Earth logs one diagnostic pointing at `agent install`.
 	LegacyAgents bool `yaml:"-"`
+	// ConfigPath is the file this configuration was loaded from, so a running
+	// Sun can persist the pairing form's answers back to sun.yaml. Not YAML.
+	ConfigPath string `yaml:"-"`
+	// SunPublicURL is where Tresor should call Sun, when that differs from the
+	// listen address (for example a loopback bind on a machine Tresor reaches by
+	// another address). Empty means http://<bind_addr>.
+	SunPublicURL string `yaml:"sun_public_url,omitempty"`
+	// TresorAdminPassword is the gateway's admin password, stored by the
+	// Connect Tresor form so later dashboard actions work without re-entering it.
+	TresorAdminPassword string `yaml:"tresor_admin_password,omitempty"`
 	// Inputs configures Sun's input-side extensions. They are on by default, with
 	// or without this section: a product whose headline feature needs a config
 	// edit to appear is a product that looks broken on first run. Set
@@ -172,6 +189,36 @@ const (
 	AgentsCancelTimeout = 30 * time.Second
 )
 
+// CheckEarthSunURL validates the Sun URL an Earth connects to. Remote hosts
+// require HTTPS; plain HTTP is accepted only for loopback.
+func CheckEarthSunURL(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
+		return "", fmt.Errorf("invalid sun_url")
+	}
+	if u.Scheme == "http" {
+		host := u.Hostname()
+		ip := net.ParseIP(host)
+		if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
+			return "", fmt.Errorf("remote sun_url requires HTTPS")
+		}
+	}
+	return strings.TrimRight(raw, "/"), nil
+}
+
+// CheckGatewayURL validates a gateway_url the same way Sun's config does.
+func CheckGatewayURL(raw string) error {
+	u, e := url.Parse(raw)
+	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Path != "" && u.Path != "/") || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("invalid gateway_url")
+	}
+	ip := net.ParseIP(u.Hostname())
+	if u.Scheme == "http" && u.Hostname() != "localhost" && (ip == nil || !ip.IsLoopback()) {
+		return fmt.Errorf("remote gateway_url requires HTTPS")
+	}
+	return nil
+}
+
 func (c Config) ValidateIntegration() error {
 	configured := c.IntegrationToken != "" || c.GatewayURL != "" || c.GatewayControlToken != ""
 	if !configured {
@@ -224,6 +271,7 @@ func Load(path, role string) (Config, error) {
 		return Config{}, fmt.Errorf("config role %q does not match %q", c.Role, role)
 	}
 	c.Role = role
+	c.ConfigPath = path
 	if c.BindAddr == "" {
 		if role == "earth" {
 			c.BindAddr = "127.0.0.1:11521"
@@ -262,22 +310,18 @@ func Load(path, role string) (Config, error) {
 		}
 	}
 	if role == "earth" {
-		if strings.TrimSpace(c.SunURL) == "" {
-			return Config{}, fmt.Errorf("earth config requires sun_url")
-		}
-		u, err := url.Parse(c.SunURL)
-		if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "https" && u.Scheme != "http") {
-			return Config{}, fmt.Errorf("invalid sun_url")
-		}
-		if u.Scheme == "http" {
-			host := u.Hostname()
-			ip := net.ParseIP(host)
-			if host != "localhost" && (ip == nil || !ip.IsLoopback()) {
-				return Config{}, fmt.Errorf("remote sun_url requires HTTPS")
+		// sun_url, runner_id and runner_token may be absent on a fresh install:
+		// the operator connects from the Earth dashboard instead of editing YAML,
+		// and ValidateEarthRuntime refuses to run until the pairing is complete.
+		if strings.TrimSpace(c.SunURL) != "" {
+			if _, err := CheckEarthSunURL(c.SunURL); err != nil {
+				return Config{}, err
 			}
 		}
-		if _, err := uuid.Parse(c.RunnerID); err != nil {
-			return Config{}, fmt.Errorf("earth config requires a UUID runner_id")
+		if strings.TrimSpace(c.RunnerID) != "" {
+			if _, err := uuid.Parse(c.RunnerID); err != nil {
+				return Config{}, fmt.Errorf("earth config requires a UUID runner_id")
+			}
 		}
 		if strings.TrimSpace(c.RunnerToken) != c.RunnerToken || strings.ContainsAny(c.RunnerToken, "\r\n\x00") {
 			return Config{}, fmt.Errorf("invalid runner_token")

@@ -36,12 +36,23 @@ type Options struct {
 	Environments *environments.Manager
 	// EnvironmentsDir is the catalogue path shown in the dashboard.
 	EnvironmentsDir string
-	// Tresor reaches the model gateway so the dashboard can make a bot routable.
-	// Nil means no gateway was found, which is reported rather than guessed at.
-	Tresor TresorAdmin
-	// TresorPipeline is the bridge pipeline used when Tresor needs a routing rule
-	// created for the first time.
-	TresorPipeline string
+	// Tresor returns the current model gateway admin client and the bridge
+	// pipeline built from the settings in force. A getter rather than values so
+	// the Connect Tresor form can pair the gateway while Sun is running.
+	Tresor func() (TresorAdmin, string)
+	// Pairing serves the Connect Tresor form's probe and connect actions. Nil
+	// disables the card's action buttons with a clear error.
+	Pairing TresorPairing
+	// PairingState reports what the Connect Tresor form should show before the
+	// operator types anything: the configured gateway URL and whether a
+	// password is on file. The stored password itself is never returned.
+	PairingState func() any
+}
+
+// TresorPairing is the slice of gateway pairing the dashboard needs.
+type TresorPairing interface {
+	ProbeTresor(ctx context.Context, url, adminPassword string) (any, error)
+	ConnectTresor(ctx context.Context, url, adminPassword, publicURL, downstreamID, outputModelID string) (any, error)
 }
 
 // TresorAdmin is the slice of the gateway the dashboard needs. It is an interface
@@ -167,6 +178,15 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.events(w, r)
 	case "environments":
 		a.environmentsRoute(w, r, parts)
+	case "tresor":
+		// GET /api/tresor is the pairing form's starting state; the two POST
+		// routes are probe and connect. Modelled as subresources of one object
+		// rather than verbs at the top level.
+		if len(parts) == 1 {
+			a.tresorPairingState(w, r)
+			return
+		}
+		a.tresorPairing(w, r, parts)
 	default:
 		writeErr(w, 404, "not found")
 	}

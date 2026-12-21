@@ -118,11 +118,10 @@ func (c *Client) Register(ctx context.Context, req Request) (Report, error) {
 
 // PipelineJSON builds the bridge pipeline a newly created rule needs.
 //
-// The field names are the bridge plugin's own configuration names, which differ
-// from Sun's: the plugin calls the service token "token" and Sun calls it
-// integration_token. Getting this backwards produces a rule that looks correct and
-// authenticates every call as anonymous, so it is built in one place from values
-// the operator already configured rather than written out by hand.
+// The field names are the bridge plugin's own configuration schema: sun_url,
+// service_token and control_token, with additionalProperties false, so a wrong
+// name is refused by Tresor when the rule is saved. Sun's own config calls the
+// service token integration_token; the translation happens here, once.
 func PipelineJSON(sunURL, integrationToken, controlToken string) (string, error) {
 	if sunURL == "" || integrationToken == "" || controlToken == "" {
 		return "", errors.New("tresor: the bridge pipeline needs a Sun URL and both tokens")
@@ -135,8 +134,8 @@ func PipelineJSON(sunURL, integrationToken, controlToken string) (string, error)
 		"id":        id.String(),
 		"plugin_id": BridgePluginID,
 		"config": map[string]string{
-			"url":           sunURL,
-			"token":         integrationToken,
+			"sun_url":       sunURL,
+			"service_token": integrationToken,
 			"control_token": controlToken,
 		},
 	}}
