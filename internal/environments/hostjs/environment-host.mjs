@@ -436,6 +436,11 @@ class InputHost {
           name: tool.name,
           description: String(tool.description ?? ""),
           parameters: tool.parameters && typeof tool.parameters === "object" ? tool.parameters : { type: "object", properties: {} },
+          // Carried through because Sun only gates what an adapter declared, and a
+          // forgotten label would be an ungated message send. Passed verbatim: Sun
+          // refuses a label it does not recognise, so a typo fails discovery rather
+          // than silently skipping the gate.
+          ...(tool.side_effect ? { side_effect: String(tool.side_effect) } : {}),
         });
       }
       this.writer.result(id, { tools });

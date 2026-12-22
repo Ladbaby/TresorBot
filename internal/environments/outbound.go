@@ -61,7 +61,7 @@ func CheckOutbound(gate ConversationGate, instance string, args map[string]any) 
 // their own platform's vocabulary, and a gate that silently read "" would refuse
 // every send, or worse, be bypassed by an adapter that renamed a field.
 func outboundConversation(args map[string]any) string {
-	for _, key := range []string{"conversation", "chat_id", "chat", "to", "channel"} {
+	for _, key := range []string{"conversation", "chat_id", "channel_id", "chat", "to", "channel"} {
 		if value, ok := args[key]; ok {
 			switch typed := value.(type) {
 			case string:
