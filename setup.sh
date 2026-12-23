@@ -120,13 +120,8 @@ if [[ ":$PATH:" != *":$bin_dir:"* ]]; then
     # shellcheck disable=SC2016 # Print a literal $PATH for the user's profile.
     printf '\nAdd this to your shell profile:\n  export PATH="%s:$PATH"\n' "$bin_dir"
 fi
-printf '\nEdit the config before starting. No services have been started.\n'
+printf '\nEdit each config, then start the components you installed:\n'
 for component in "${roles[@]}"; do
-    if [[ "$component" == sun ]]; then
-        printf 'Sun: choose your owner password and tokens, then run:\n'
-    else
-        printf 'Earth: install Node.js and Pi Agent, enroll this Earth in Sun, then review Earth config. Run:\n'
-    fi
     printf '  "%s/tresorbot-%s" --config "%s/%s.yaml"\n' "$bin_dir" "$component" "$config_dir" "$component"
 done
-printf 'Sun dashboard: http://127.0.0.1:11520\nConnect Tresor using the README: https://github.com/Ladbaby/TresorBot#connect-tresor\n'
+printf '\nNo services have been started. Follow the getting started guide for dashboards, connecting to Sun and Tresor, and installing an agent:\n  https://ladbaby.github.io/TresorBot-docs/docs/user/getting-started\n'

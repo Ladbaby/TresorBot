@@ -150,12 +150,13 @@ try {
     }
 
     Write-Host "Installed TresorBot $versionTag ($($roles -join ', ')) under $binDir."
+    Write-Host 'Edit each config, then start the components you installed:'
     foreach ($itemRole in $roles) {
-        Write-Host "${itemRole}: edit '$configDir/$itemRole.yaml', then run:"
         Write-Host "  & `"$binDir/tresorbot-$itemRole.exe`" --config `"$configDir/$itemRole.yaml`""
-        if ($itemRole -eq 'earth') { Write-Host 'Earth requires Node.js and Pi.' }
-        if ($itemRole -eq 'sun') { Write-Host 'Configure Sun credentials/tokens, start Sun, then create a runner to enroll Earth.' }
     }
+    Write-Host ''
+    Write-Host 'No services have been started. Follow the getting started guide for dashboards, connecting to Sun and Tresor, and installing an agent:'
+    Write-Host '  https://ladbaby.github.io/TresorBot-docs/docs/user/getting-started'
     Write-Host 'Add ~/.local/bin to your user PATH manually if desired; this installer does not change PATH.'
 } catch {
     Write-Error $_
