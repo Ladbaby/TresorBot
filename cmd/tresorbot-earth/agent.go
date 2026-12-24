@@ -39,6 +39,11 @@ func runAgent(args []string) error {
 		}
 		installed, err := adapters.Install(context.Background(), adapters.InstallInput{
 			URL: positional[0], SHA256: digest, Dir: dir,
+			// Adapter bundles are published as GitHub release assets, which
+			// redirect to asset storage; Install refuses redirects by default.
+			// Empty repo accepts any github.com/<owner>/<repo>/releases/ path so
+			// custom bundle URLs work too.
+			Client: adapters.GitHubReleaseClient(""),
 		})
 		if err != nil {
 			return err

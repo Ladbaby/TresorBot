@@ -1,9 +1,78 @@
 <!doctype html>
-<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Earth</title>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TresorBot Earth</title>
 <link rel="icon" href="/logo.png" type="image/png">
-<style>body{font:16px system-ui;max-width:760px;margin:3rem auto;padding:0 1rem;color:#17212b}fieldset{margin:1rem 0;padding:1rem;border:1px solid #ccd3d9;border-radius:8px}label{display:block;margin:.8rem 0}input{display:block;width:100%;box-sizing:border-box;padding:.6rem}button{padding:.6rem 1rem}#message{min-height:1.5em}dd{overflow-wrap:anywhere;margin-bottom:.5rem}h1{display:flex;align-items:center;gap:.6rem;margin:0 0 .5rem}h1 img{width:40px;height:40px}</style>
-<h1><img src="/logo.png" alt="" width="40" height="40">Earth</h1><p id="message">Loading…</p><section id="login" hidden><label>Owner password<input id="password" type="password" autocomplete="current-password"></label><button id="loginButton">Sign in</button></section>
-<main id="app" hidden><h2>Local setup</h2><dl id="status"></dl>
-<h2>Connect to Sun</h2><p>Type the address of the Sun you want this Earth to work for and that Sun's admin password. Earth registers itself, gets its own credential, and starts working without a restart. The password is used once for this request and is not saved here.</p><form id="pair"><label>Sun address<input name="sun_url" placeholder="https://sun.example.com"></label><label>Sun admin password<input name="admin_password" type="password" autocomplete="new-password"></label><label>Name for this Earth (shown in Sun's list)<input name="earth_name"></label><p><button type="submit">Connect to Sun</button></p></form><p id="pairMessage"></p>
-<h2>Settings</h2><p>Settings save automatically when you leave a field. New assignments use the updated settings.</p><form id="settings"><label>Default workspace<input name="default_workspace"></label><label>Default agent adapter<input name="default_adapter" placeholder="for example pi"></label><p>Work that needs a machine runs on this adapter when the bot chose none of its own. Leave it empty and such work fails here with a message.</p><details><summary>Advanced path overrides</summary><label>Agent adapters directory<input name="agents_dir"></label></details><p><button type="submit">Save</button> <button type="button" id="logout">Sign out</button></p></form></main>
-<script src="/app.js"></script></html>
+<link rel="apple-touch-icon" href="/logo.png">
+<link rel="stylesheet" href="/style.css">
+<script>
+// Applied before first paint so a light-theme owner never sees a dark flash.
+// The stored choice wins; the operating system decides only until there is one.
+(function () {
+    var stored = null;
+    try { stored = localStorage.getItem('tresorbot-theme'); } catch (e) {}
+    var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    document.documentElement.setAttribute('data-theme', stored || (dark ? 'dark' : 'light'));
+})();
+</script>
+</head>
+<body>
+
+<!-- Login is the whole page until it succeeds; nothing else is rendered behind it. -->
+<div id="login-view" class="login-wrap" hidden>
+    <form class="login-card" id="login-form">
+        <img class="login-logo" src="/logo.png" alt="" width="64" height="64">
+        <h1>TresorBot Earth</h1>
+        <p>Sign in to connect this machine to a Sun and manage the work it runs.</p>
+        <label>Password
+            <input type="password" id="login-password" autocomplete="current-password" required>
+        </label>
+        <button class="btn-primary" type="submit">Sign in</button>
+        <p id="login-error" class="notice notice-danger" hidden></p>
+    </form>
+</div>
+
+<div id="app" class="app-layout" hidden>
+    <button class="menu-toggle" id="menu-toggle" aria-label="Show navigation" aria-expanded="false">☰</button>
+
+    <aside class="sidebar" id="sidebar">
+        <div class="sidebar-brand">
+            <img class="brand-mark" src="/logo.png" alt="" width="28" height="28">
+            <span>TresorBot</span>
+            <span class="brand-role">Earth</span>
+        </div>
+
+        <nav class="sidebar-nav" id="tabs" aria-label="Sections">
+            <button class="tab active" data-tab="overview"><span aria-hidden="true">🌍</span><span class="tab-label">Overview</span></button>
+            <button class="tab" data-tab="connect"><span aria-hidden="true">🔗</span><span class="tab-label">Connect to Sun</span></button>
+            <button class="tab" data-tab="settings"><span aria-hidden="true">⚙️</span><span class="tab-label">Settings</span></button>
+        </nav>
+
+        <div class="sidebar-footer">
+            <div class="live-status" title="Connection to Sun">
+                <span class="live-dot" id="live-dot"></span>
+                <span id="live-text">Loading…</span>
+            </div>
+            <button class="sidebar-button" id="theme-toggle" title="Switch between dark and light">
+                <span class="theme-icon-dark">🌙 Dark</span>
+                <span class="theme-icon-light">☀️ Light</span>
+            </button>
+            <button class="sidebar-button" id="logout">🚪 Sign out</button>
+        </div>
+    </aside>
+
+    <div class="main-wrapper">
+        <main>
+            <p id="status" role="status" aria-live="polite"></p>
+            <section class="tab-content active" id="tab-overview"></section>
+            <section class="tab-content" id="tab-connect"></section>
+            <section class="tab-content" id="tab-settings"></section>
+        </main>
+    </div>
+</div>
+
+<script src="/app.js"></script>
+</body>
+</html>

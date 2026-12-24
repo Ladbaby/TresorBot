@@ -40,6 +40,10 @@ func runEnvironment(args []string) error {
 		}
 		installed, err := adapters.Install(context.Background(), adapters.InstallInput{
 			URL: positional[0], SHA256: digest, Dir: dir, ManifestName: environments.ManifestName,
+			// Published environment bundles are GitHub release assets, whose
+			// download redirects to asset storage; Install refuses redirects
+			// by default, so pass a release-aware client here.
+			Client: adapters.GitHubReleaseClient(""),
 		})
 		if err != nil {
 			return err
