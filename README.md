@@ -27,23 +27,29 @@ Choose `sun`, `earth`, or `both`. Install Sun on your main machine and Earth whe
 **Linux/macOS:**
 
 ```sh
+curl -fsSL https://raw.githubusercontent.com/Ladbaby/TresorBot/main/setup.sh | bash
+# Or pick the role up front:
 curl -fsSL https://raw.githubusercontent.com/Ladbaby/TresorBot/main/setup.sh | bash -s -- sun
 # Or include pre-releases:
 curl -fsSL https://raw.githubusercontent.com/Ladbaby/TresorBot/main/setup.sh | bash -s -- earth --prerelease
-# Or pin a version instead:
+# Or pin a version and Earth adapters:
 curl -fsSL https://raw.githubusercontent.com/Ladbaby/TresorBot/main/setup.sh | TRESORBOT_VERSION=v0.1.0 bash -s -- both
+curl -fsSL https://raw.githubusercontent.com/Ladbaby/TresorBot/main/setup.sh | bash -s -- earth --adapters pi
+# Skip every prompt (for scripts):
+curl -fsSL https://raw.githubusercontent.com/Ladbaby/TresorBot/main/setup.sh | TRESORBOT_NONINTERACTIVE=true bash -s -- earth
 ```
 
 **Windows PowerShell:**
 
 ```powershell
 Invoke-WebRequest https://raw.githubusercontent.com/Ladbaby/TresorBot/main/setup.ps1 -OutFile setup.ps1
-.\setup.ps1 -Role Sun
-# Or: .\setup.ps1 -Role Earth -Prerelease
+.\setup.ps1
+# Or: .\setup.ps1 -Role Sun
+# Or: .\setup.ps1 -Role Earth -Prerelease -Adapters pi,claude-code
 # Or: .\setup.ps1 -Role Both -Version v0.1.0
 ```
 
-The installers verify downloads, back up replaced binaries, and preserve existing configs. Binaries go in `~/.local/bin`; configs go in `~/.config/tresorbot`. Follow the printed commands to edit the config and start your selected component. Installation does not install Pi, start services, or connect Tresor automatically.
+The installers verify downloads, back up replaced binaries, and preserve existing configs. Binaries go in `~/.local/bin`; configs go in `~/.config/tresorbot`. 
 
 ### Build from source
 
@@ -59,7 +65,9 @@ Commands below use Linux/macOS syntax. On Windows, add `.exe` to binary names an
 
 ### Configure and start
 
-If you used an installer, edit its configs under `~/.config/tresorbot` and use the full startup commands it prints.
+If you used an installer, the admin password is already set, Earth adapters are already installed unless you chose otherwise, and the installer prints the startup commands.
+Edit the configs under `~/.config/tresorbot` and start the services. 
+Then open the dashboards: Sun at **http://127.0.0.1:11520** (**Settings → Connect Tresor**) and, on each Earth machine, **http://127.0.0.1:11521** (**Connect to Sun**).
 
 ---
 
