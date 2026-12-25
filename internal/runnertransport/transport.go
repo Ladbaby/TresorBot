@@ -50,6 +50,11 @@ type Options struct {
 	Changed             func()
 	Disconnected        func(string)
 	AuthorizeAssignment func(context.Context, store.Assignment, store.Task) (*GatewayScope, error)
+	// Instructions composes the system prompt for one assignment. It is read at
+	// dispatch rather than admission, so the prompt carries the bot's live
+	// instructions and memory index instead of whatever the task snapshot held
+	// when the turn was queued. Optional: nil sends none.
+	Instructions func(store.Task) string
 }
 type connection struct {
 	ws         *websocket.Conn
@@ -67,6 +72,7 @@ type Hub struct {
 	conns               map[string]*connection
 	closed              bool
 	authorizeAssignment func(context.Context, store.Assignment, store.Task) (*GatewayScope, error)
+	instructions        func(store.Task) string
 }
 
 func New(o Options) *Hub {
@@ -74,7 +80,7 @@ func New(o Options) *Hub {
 	if max <= 0 || max > contracts.MaxRunnerRecordBytes {
 		max = contracts.MaxRunnerRecordBytes
 	}
-	return &Hub{authorizeAssignment: o.AuthorizeAssignment, store: o.Store, max: max, reconcile: o.Reconciler, changed: o.Changed, disconnected: o.Disconnected, conns: map[string]*connection{}}
+	return &Hub{authorizeAssignment: o.AuthorizeAssignment, instructions: o.Instructions, store: o.Store, max: max, reconcile: o.Reconciler, changed: o.Changed, disconnected: o.Disconnected, conns: map[string]*connection{}}
 }
 func (h *Hub) current(id string, c *connection) bool {
 	h.mu.RLock()
@@ -133,7 +139,21 @@ func (h *Hub) Dispatch(ctx context.Context, a store.Assignment) error {
 	if currentTask.AssignmentID != a.ID || currentTask.Epoch != a.Epoch || currentTask.CancelRequested || !h.current(a.RunnerID, c) {
 		return scheduler.ErrUnavailable
 	}
-	input, e := json.Marshal(ExecutionInput{Gateway: scope, Task: json.RawMessage(t.Input), Snapshot: json.RawMessage(t.Snapshot)})
+	var instructions string
+	var snapshot []byte = currentTask.Snapshot
+	if h.instructions != nil {
+		instructions = h.instructions(currentTask)
+		// The prompt also goes into a per-dispatch copy of the snapshot, so an
+		// Earth still running a Sun without the top-level field gives its agent
+		// the composed prompt instead of only the bare snapshot field. This copy
+		// is never persisted, so the snapshot compared at admission is unchanged.
+		if instructions != "" {
+			if withPrompt, err := withSnapshotInstructions(currentTask.Snapshot, instructions); err == nil {
+				snapshot = withPrompt
+			}
+		}
+	}
+	input, e := json.Marshal(ExecutionInput{Gateway: scope, Task: json.RawMessage(currentTask.Input), Snapshot: snapshot, Instructions: instructions})
 	if e != nil {
 		return e
 	}
@@ -144,10 +164,32 @@ func (h *Hub) Dispatch(ctx context.Context, a store.Assignment) error {
 	return h.send(ctx, a.RunnerID, c, m)
 }
 
+// withSnapshotInstructions returns the snapshot with its instructions replaced
+// by the composed prompt. The map round trip keeps every other snapshot field
+// exactly as stored, because the Earth decodes the snapshot into the same Bot
+// shape Sun wrote.
+func withSnapshotInstructions(raw []byte, instructions string) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(instructions)
+	if err != nil {
+		return nil, err
+	}
+	fields["instructions"] = encoded
+	return json.Marshal(fields)
+}
+
 type ExecutionInput struct {
 	Task     json.RawMessage `json:"task"`
 	Gateway  *GatewayScope   `json:"gateway,omitempty"`
 	Snapshot json.RawMessage `json:"snapshot"`
+	// Instructions is the system prompt composed by Sun for this turn. It is
+	// sent beside the snapshot rather than inside it because it includes live
+	// state (memory index) that must not become part of the compared execution
+	// context. Earth prefers it over the snapshot's own instructions when set.
+	Instructions string `json:"instructions,omitempty"`
 }
 
 // GatewayScope contains only assignment-scoped authority, never control credentials.

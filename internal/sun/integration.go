@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 	"tresorbot/internal/bottools"
 	"tresorbot/internal/bridge"
 	"tresorbot/internal/chatinput"
@@ -36,19 +35,10 @@ func (a *Application) botDecision(bot store.Bot, clientFormat, conversationKey s
 	if a.environments != nil {
 		definitions = append(definitions, bottools.EnvironmentDefinitions()...)
 	}
-	instructions := "You are the bot " + bot.Name + ". Use TresorBotMemoryList, TresorBotMemoryRead and TresorBotMemoryWrite for durable memory. Private memory belongs to this bot; shared writes require permission. Use TresorBotContactsList to discover permitted recipients and TresorBotSendMessage for explicitly requested communication; it runs the recipient on an Earth and waits for its reply. Include only the context you intend to share. Read revisions before modifying existing Markdown."
-	instructions += " You answer as a conversation unless this conversation has been switched to an agent runtime; use TresorBotRuntimeSwitch only when the person asks for a machine or the work plainly needs one, since switching is expensive and loses the prompt cache."
-	if index, err := a.memory.Index(bot.ID, bot.ID); err == nil && strings.TrimSpace(index) != "" {
-		instructions += "\n\n" + index
-	}
-	// A conversation that arrived here from another runtime has a handover summary
-	// as its only history. It goes below the bot's own identity so the bot knows
-	// who it is before it reads what happened.
-	if conversationKey != "" {
-		if rt, err := a.store.GetConversationRuntime(bot.ID, conversationKey); err == nil && strings.TrimSpace(rt.Compacted) != "" {
-			instructions += "\n\nWhere this conversation got to before it moved to this runtime:\n" + rt.Compacted
-		}
-	}
+	// The guidance is composed in one place (instructions.go) so a chat turn and
+	// an Earth agent turn see the same identity, tool guidance, memory index and
+	// runtime handover.
+	instructions := a.botInstructions(bot, conversationKey, false)
 	// The stream policy shapes streaming response content only; the client's
 	// stream request always governs the transport.
 	streamCfg, err := a.store.StreamSettings()
@@ -72,10 +62,11 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 	if err != nil {
 		return nil, nil, err
 	}
-	// newTools, not bottools.New: a second handler without the bridge would answer
-	// TresorBotToolSearch with "no environments are enabled" on the integration
-	// path specifically, which looks like a configuration problem rather than a bug.
-	tools := a.newTools()
+	// The tool handler is read per call from a.bottools rather than captured here.
+	// This service is built before environments open, and a handler from that
+	// moment has no environment bridge, so its meta-tools would answer
+	// TresorBotToolSearch with "no environments are enabled" while environments
+	// are running.
 	parse := func(raw json.RawMessage, alias string) (json.RawMessage, bool, error) {
 		input, e := chatinput.Parse(raw, alias)
 		if e != nil {
@@ -107,6 +98,9 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 			return a.botDecision(bot, clientFormat, conversation)
 		},
 		Tools: func(w http.ResponseWriter, r *http.Request, raw json.RawMessage) {
+			// Read per request: the environment bridge is attached after startup
+			// replaced the handler, and this closure outlives it.
+			tools := a.bottools
 			reply := func(status int, payload any) {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)

@@ -164,7 +164,7 @@ func (s *Store) pinnedBot(tx *sql.Tx, bot Bot, conversationKey string) (Bot, str
 		return bot, "", err
 	}
 	if rt.Compacted != "" {
-		bot.Instructions = bot.Instructions + compactionSection + rt.Compacted
+		bot.Instructions = bot.Instructions + CompactionSection + rt.Compacted
 	}
 	if !rt.Pinned() {
 		return bot, "", nil
@@ -174,11 +174,18 @@ func (s *Store) pinnedBot(tx *sql.Tx, bot Bot, conversationKey string) (Bot, str
 	return bot, rt.RunnerID, nil
 }
 
-// compactionSection introduces handover text inside an instructions string. A
-// switch is the only place a conversation's runtime changes, so the only history
-// the new runtime gets is what the old one wrote; it sits below the bot's own
-// identity so the bot still knows who it is before it reads what happened.
-const compactionSection = "\n\nWhere this conversation got to before it moved to this runtime:\n"
+// CompactionSection introduces handover text appended to a snapshot's
+// instructions. A switch is the only place a conversation's runtime changes, so
+// the only history the new runtime gets is what the old one wrote; it sits below
+// the bot's own identity so the bot still knows who it is before it reads what
+// happened.
+//
+// CompactionHeading is the same text without the leading blank line, for prompt
+// builders that join parts themselves.
+const (
+	CompactionHeading = "Where this conversation got to before it moved to this runtime:\n"
+	CompactionSection = "\n\n" + CompactionHeading
+)
 
 // RunnerDefaultAdapter is the adapter an Earth runs when the bot elected none.
 func (s *Store) RunnerDefaultAdapter(id string) (string, error) {

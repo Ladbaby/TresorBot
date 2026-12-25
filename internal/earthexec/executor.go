@@ -130,6 +130,15 @@ func (e *Executor) Execute(ctx context.Context, a contracts.Assign, started func
 	for _, m := range messages {
 		history = append(history, agents.HistoryMessage{Role: m.Role, Content: m.Content})
 	}
+	// Sun composes the prompt at dispatch (bot identity, the bot's own
+	// instructions, tool guidance, memory index and any runtime handover) and
+	// sends it beside the snapshot, because the memory index is live state that
+	// must not enter the compared snapshot. An older Sun sends none, in which
+	// case the snapshot's own instructions are all there is.
+	instructions := input.Instructions
+	if strings.TrimSpace(instructions) == "" {
+		instructions = bot.Instructions
+	}
 	return e.run(ctx, agents.ExecuteRequest{
 		AssignmentID:   a.AssignmentID,
 		Epoch:          a.Epoch,
@@ -139,7 +148,7 @@ func (e *Executor) Execute(ctx context.Context, a contracts.Assign, started func
 		Adapter:        bot.Adapter,
 		Workspace:      bot.Workspace,
 		StateDir:       state,
-		Instructions:   bot.Instructions,
+		Instructions:   instructions,
 		Text:           task.Text,
 		History:        history,
 		ToolURL:        toolURL,
