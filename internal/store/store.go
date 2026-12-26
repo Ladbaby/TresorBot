@@ -6,20 +6,22 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
+	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
 )
 
 var (
-	ErrNotFound          = errors.New("not found")
-	ErrConflict          = errors.New("conflict")
-	ErrInvalid           = errors.New("invalid input or transition")
-	ErrDisabled          = errors.New("bot disabled")
+	ErrNotFound = errors.New("not found")
+	ErrConflict = errors.New("conflict")
+	ErrInvalid  = errors.New("invalid input or transition")
+	ErrDisabled = errors.New("bot disabled")
 	// ErrConversationBusy means a conversation's previous turn has not settled, so
 	// another turn cannot extend it yet. It is deliberately distinct from
 	// ErrConflict: a duplicate request key is permanent and must be acknowledged,
 	// while a busy conversation clears on its own and the upstream should retry.
-	ErrConversationBusy = errors.New("conversation has an unsettled turn")
+	ErrConversationBusy  = errors.New("conversation has an unsettled turn")
 	ErrWorkspaceRequired = errors.New("runner default workspace required")
 	// ErrAdapterRequired means an Earth was asked to run a bot that elected no
 	// agent runtime, and the Earth has no default adapter either. It is a
@@ -56,7 +58,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 14
+const supportedSchema = 15
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -264,7 +266,105 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	if version < 15 {
+		// Conversation identities are hashed before storage now (see
+		// NormalizeConversationKey): a client's raw identity can exceed the
+		// column limit and can contain the user's own words. Existing rows were
+		// written raw, so rewrite them into the same form new turns use, or the
+		// pin and transcript a conversation already has would no longer be found.
+		if err = migrateConversationKeys(tx); err != nil {
+			return fmt.Errorf("migration 15: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(15)`); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// migrateConversationKeys hashes conversation session ids and runtime pins that
+// were stored raw. It cannot be expressed in SQL because the hash is SHA-256.
+// Already-normalised values are left alone, so running it twice is a no-op.
+func migrateConversationKeys(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT id,session_id FROM conversations`)
+	if err != nil {
+		return err
+	}
+	type conversationKey struct{ id, session string }
+	var sessions []conversationKey
+	for rows.Next() {
+		var c conversationKey
+		if err = rows.Scan(&c.id, &c.session); err != nil {
+			rows.Close()
+			return err
+		}
+		sessions = append(sessions, c)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for _, c := range sessions {
+		// A closed conversation's session_id is "<key>:closed:<conversation id>".
+		// The suffix is bookkeeping and must survive, so only the key part is
+		// hashed.
+		key, suffix := splitClosedSession(c.session)
+		if key == "" || isConversationKeyHash(key) {
+			continue
+		}
+		if _, err = tx.Exec(`UPDATE conversations SET session_id=? WHERE id=?`, NormalizeConversationKey(key)+suffix, c.id); err != nil {
+			return err
+		}
+	}
+	pins, err := tx.Query(`SELECT bot_id,conversation_key FROM conversation_runtimes`)
+	if err != nil {
+		return err
+	}
+	type pinKey struct{ botID, key string }
+	var keys []pinKey
+	for pins.Next() {
+		var p pinKey
+		if err = pins.Scan(&p.botID, &p.key); err != nil {
+			pins.Close()
+			return err
+		}
+		keys = append(keys, p)
+	}
+	pins.Close()
+	if err = pins.Err(); err != nil {
+		return err
+	}
+	for _, p := range keys {
+		if p.key == "" || isConversationKeyHash(p.key) {
+			continue
+		}
+		if _, err = tx.Exec(`UPDATE conversation_runtimes SET conversation_key=? WHERE bot_id=? AND conversation_key=?`, NormalizeConversationKey(p.key), p.botID, p.key); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// splitClosedSession separates a session key from the ":closed:<id>" suffix
+// ResetConversation and resetSessionsTx append.
+//
+// The suffix is recognised only when it is exactly ":closed:" plus a UUID, so a
+// raw identity whose own text happens to contain ":closed:" (Tresor's fallback
+// identity is the JSON of the opening message) is not cut in half.
+func splitClosedSession(sessionID string) (string, string) {
+	const marker = ":closed:"
+	i := strings.LastIndex(sessionID, marker)
+	if i < 0 {
+		return sessionID, ""
+	}
+	suffix := sessionID[i+len(marker):]
+	if len(suffix) != 36 {
+		return sessionID, ""
+	}
+	if _, err := uuid.Parse(suffix); err != nil {
+		return sessionID, ""
+	}
+	return sessionID[:i], sessionID[i:]
 }
 
 var schemaV1 = []string{

@@ -42,15 +42,60 @@ func (a *Application) botInstructions(bot store.Bot, conversationKey string, onE
 			b.WriteString("\n\n" + index)
 		}
 	}
+	// The pin is read once so the handover summary and the runtime reminder
+	// cannot disagree about what this conversation is.
+	var rt store.ConversationRuntime
+	if conversationKey != "" {
+		if loaded, err := a.store.GetConversationRuntime(bot.ID, conversationKey); err == nil {
+			rt = loaded
+		}
+	}
 	// A conversation that arrived here from another runtime has a handover
 	// summary as its only history. It goes last, below the bot's own identity
 	// and memory, so the bot knows who it is before it reads what happened.
-	if conversationKey != "" {
-		if rt, err := a.store.GetConversationRuntime(bot.ID, conversationKey); err == nil && strings.TrimSpace(rt.Compacted) != "" {
-			b.WriteString("\n\n" + store.CompactionHeading + rt.Compacted)
-		}
+	if strings.TrimSpace(rt.Compacted) != "" {
+		b.WriteString("\n\n" + store.CompactionHeading + rt.Compacted)
+	}
+	if !bot.IsWorker() {
+		b.WriteString(runtimeReminder(rt, onEarth))
 	}
 	return b.String()
+}
+
+// runtimeReminder is the note appended at the very end of a plain conversation's
+// prompt saying what this turn can and cannot do.
+//
+// It exists because the tool surface is identical on both sides of a runtime
+// switch: the model sees no shell on either, and a small model has been observed
+// describing a command it never ran. Naming the runtime plainly makes a missing
+// capability read as missing instead of invented.
+//
+// Placement is deliberate. Prompt caches key on the longest common prefix of
+// the request, so everything that is stable across turns of one conversation
+// (identity, owner instructions, memory index, handover summary) is written
+// before this, and the note sits after all of it. A plain conversation's prefix
+// is therefore unchanged turn to turn; only a runtime switch -- which starts a
+// new session anyway -- alters the suffix.
+func runtimeReminder(rt store.ConversationRuntime, onEarth bool) string {
+	if onEarth {
+		// On an Earth the runtime is real and the guidance already says so; there
+		// is nothing to warn about.
+		return ""
+	}
+	const open, close = "\n\n<system-reminder>\n", "\n</system-reminder>"
+	state := "This turn is answered as a plain conversation. No agent runtime is attached: there is no shell, no workspace and no files on a machine for this turn. Do not claim to have run a command, read or written a file, or seen anything outside this conversation. If the work needs a machine, call TresorBotRuntimeSwitch."
+	switch {
+	case rt.Pinned():
+		// A pin exists but this turn came through the plain path: the pin lookup
+		// failed or the runtime was not reachable, so the answer is a plain
+		// conversation. Saying so keeps the model from narrating a machine turn.
+		state = "This conversation is pinned to an agent runtime, but that runtime is not answering this turn: the answer is a plain conversation with no shell, workspace or files. Do not claim machine work happened; tell the person the runtime was not available."
+	case strings.TrimSpace(rt.Compacted) != "":
+		// The conversation was switched back from an Earth. The summary above is
+		// the only record of that work.
+		state = "This conversation was switched back from an agent runtime to a plain conversation. This turn is answered as a plain conversation with no shell, workspace or files; the summary above is the only record of the work that ran on the machine. Do not claim to have run a command or read a file now."
+	}
+	return open + state + close
 }
 
 // earthInstructions is the prompt for an assignment being dispatched to an

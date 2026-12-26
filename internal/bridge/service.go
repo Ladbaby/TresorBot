@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"strings"
@@ -138,6 +139,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 400, "invalid_integration_input")
 		return
 	}
+	// Normalise the client's conversation identity once, here, so every decision
+	// made from it -- pin lookup, prompt composition, tool scope, admission --
+	// agrees on the same key. It is idempotent, so a key Sun itself normalised
+	// and Tresor handed back is left unchanged.
+	input.Conversation = store.NormalizeConversationKey(input.Conversation)
 	binding := s.o.BindingID
 	if s.o.ResolveBinding != nil {
 		binding, err = s.o.ResolveBinding(r.Context())
@@ -255,13 +261,20 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // conversationPinned reports whether a conversation elected an agent runtime.
 //
 // An unknown or empty conversation is not pinned: that is the ordinary case, and
-// a lookup failure must not silently move a chat onto a machine.
+// a lookup failure must not silently move a chat onto a machine. The failure is
+// logged rather than swallowed, because a store error and "no pin" produce the
+// same plain-conversation answer and an operator would otherwise have no way to
+// see that a pin was skipped.
 func (s *Service) conversationPinned(bot store.Bot, conversation string) bool {
 	if conversation == "" {
 		return false
 	}
 	rt, err := s.o.Store.GetConversationRuntime(bot.ID, conversation)
-	return err == nil && rt.Pinned()
+	if err != nil {
+		log.Printf("runtime pin lookup failed for bot %s: %v", bot.Alias, err)
+		return false
+	}
+	return rt.Pinned()
 }
 
 // supportedClientFormat reports whether a bot can answer a request from this

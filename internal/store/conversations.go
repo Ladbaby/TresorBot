@@ -15,6 +15,44 @@ import (
 
 const maxConversationSessionID = 256
 
+// NormalizeConversationKey turns a client's conversation identity into a key Sun
+// can store and compare.
+//
+// A conversation key is only ever used to tell two conversations apart and to
+// look up a runtime pin; the identity itself never needs to be read back. The
+// client's identity can be arbitrarily long (Tresor's fallback is the JSON of
+// the opening message, which passes 256 bytes after a sentence or two of
+// Chinese) and can contain anything the client sent, so it is hashed rather than
+// stored raw. That also stops a user's own words landing in keys and headers.
+//
+// The transformation is idempotent: a 64-character lowercase hex value is
+// treated as an already normalised key and returned unchanged. Sun echoes its
+// normalised key back through Tresor, which hands it back on tool calls, and
+// hashing that again would produce a different key and silently lose the pin.
+func NormalizeConversationKey(raw string) string {
+	key := strings.TrimSpace(raw)
+	if key == "" {
+		return ""
+	}
+	if isConversationKeyHash(key) {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+func isConversationKeyHash(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // ConversationRef names the conversation a (bot, scope, session) resolves to.
 //
 // Empty means the session has no conversation yet, which is not an error: it is
@@ -31,6 +69,7 @@ type ConversationRef struct {
 // whose last turn has not settled cannot be extended, because
 // AdmitConversationTask requires the complete transcript plus one new turn.
 func (s *Store) ConversationBySession(botID, scope, sessionID string) (ConversationRef, error) {
+	sessionID = NormalizeConversationKey(sessionID)
 	var ref ConversationRef
 	var taskID sql.NullString
 	err := s.db.QueryRow(`SELECT id, COALESCE(task_id,'') FROM conversations WHERE bot_id=? AND scope=? AND session_id=?`, botID, scope, sessionID).Scan(&ref.ConversationID, &taskID)
@@ -56,6 +95,7 @@ func (s *Store) ConversationBySession(botID, scope, sessionID string) (Conversat
 // one. The rows are kept: the old transcript is still evidence of what happened,
 // and deleting it would make a /new indistinguishable from data loss.
 func (s *Store) ResetConversation(botID, scope, sessionID string) error {
+	sessionID = NormalizeConversationKey(sessionID)
 	_, err := s.db.Exec(`UPDATE conversations SET session_id = session_id || ':closed:' || id WHERE bot_id=? AND scope=? AND session_id=?`, botID, scope, sessionID)
 	return err
 }
@@ -162,6 +202,7 @@ func (s *Store) ConversationMessages(conversationID string) ([]chatinput.Message
 // AdmitConversationTask preserves a structured, bot-and-binding-scoped transcript.
 // Continuations must supply the full completed transcript plus one new user turn.
 func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input []byte) (Task, bool, error) {
+	sessionID = NormalizeConversationKey(sessionID)
 	if botID == "" || scope == "" || len(scope) > 256 || len(key) > 256 || len(sessionID) > maxConversationSessionID || !utf8.ValidString(sessionID) || strings.TrimSpace(sessionID) != sessionID || strings.ContainsAny(sessionID, "\r\n\x00") {
 		return Task{}, false, ErrInvalid
 	}

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"tresorbot/internal/store"
@@ -65,13 +64,15 @@ func ChatInvoker(st *store.Store, wake func(), parse func(json.RawMessage, strin
 		// tool call carried, and the pin must be looked up by the key it was
 		// written with -- a mismatch would silently run the turn on the wrong
 		// runtime, or on none.
+		//
+		// The client's identity is normalised rather than rejected: Tresor's
+		// fallback identity is the JSON of the opening message, so it is often
+		// longer than 256 bytes and can contain anything the client typed. Hashing
+		// it here keeps the stored key short, stable and free of user text.
 		if input.Conversation != "" {
-			if len(input.Conversation) > 256 || strings.ContainsAny(input.Conversation, "\r\n\x00") {
-				chatFailure(w, 400, "invalid_conversation_id")
-				return
-			}
 			sessionID, sessionSeen = input.Conversation, true
 		}
+		sessionID = store.NormalizeConversationKey(sessionID)
 		var task store.Task
 		if _, chat := payload["chat"]; chat {
 			task, _, err = st.AdmitConversationTask(bot.ID, "bridge:"+input.BindingID, key, sessionID, taskBody)

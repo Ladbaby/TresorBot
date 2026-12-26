@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 )
@@ -252,10 +253,11 @@ func (r ManagedToolRequest) Validate() error {
 	if r.Execution.AliasID == "" || r.Execution.ExecutionID == "" || !validOperationID(r.OperationID) || r.Tool == "" || len(r.Arguments) == 0 || !json.Valid(r.Arguments) {
 		return errors.New("invalid managed tool request")
 	}
-	// The conversation id is stored as a lookup key and echoed in replies, so a
-	// control character or an unbounded value is refused here rather than at the
-	// store.
-	if len(r.ConversationID) > 256 || strings.ContainsAny(r.ConversationID, "\r\n\x00") {
+	// The conversation id is normalised by its consumer before it is stored: a
+	// client's identity can be arbitrarily long (Tresor's fallback is the JSON of
+	// the opening message) and can contain anything the user typed, so it is
+	// refused only when it is not valid UTF-8.
+	if !utf8.ValidString(r.ConversationID) {
 		return errors.New("invalid conversation id")
 	}
 	return nil

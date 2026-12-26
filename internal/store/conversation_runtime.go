@@ -51,6 +51,7 @@ func conversationRuntime(q interface {
 	QueryRow(string, ...any) *sql.Row
 }, botID, key string) (ConversationRuntime, error) {
 	var rt ConversationRuntime
+	key = NormalizeConversationKey(key)
 	if botID == "" || key == "" || len(key) > maxConversationSessionID {
 		return rt, ErrInvalid
 	}
@@ -77,6 +78,7 @@ func conversationRuntime(q interface {
 // the owner-facing check applies -- because refusing there would break every
 // deployment whose Earth has not reported one yet.
 func (s *Store) SetConversationRuntime(botID, key, runnerID, adapter, compacted string) error {
+	key = NormalizeConversationKey(key)
 	if botID == "" || key == "" || len(key) > maxConversationSessionID || len(compacted) > MaxCompactedBytes {
 		return ErrInvalid
 	}
@@ -132,6 +134,7 @@ func resetSessionsTx(tx *sql.Tx, botID, sessionID string) error {
 // conversation is closed for the same reason a pin closes it: the runtime that
 // answers next is a different one.
 func (s *Store) ClearConversationRuntime(botID, key, compacted string) error {
+	key = NormalizeConversationKey(key)
 	if botID == "" || key == "" || len(key) > maxConversationSessionID || len(compacted) > MaxCompactedBytes || strings.ContainsRune(compacted, 0) {
 		return ErrInvalid
 	}

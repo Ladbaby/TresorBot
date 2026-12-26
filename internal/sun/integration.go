@@ -37,8 +37,16 @@ func (a *Application) botDecision(bot store.Bot, clientFormat, conversationKey s
 	}
 	// The guidance is composed in one place (instructions.go) so a chat turn and
 	// an Earth agent turn see the same identity, tool guidance, memory index and
-	// runtime handover.
-	instructions := a.botInstructions(bot, conversationKey, false)
+	// runtime handover. A pinned conversation runs on an agent runtime however
+	// its turn reached this decision, so the prompt is told that rather than
+	// being handed the plain-conversation wording by assumption.
+	onEarth := false
+	if conversationKey != "" {
+		if rt, err := a.store.GetConversationRuntime(bot.ID, conversationKey); err == nil {
+			onEarth = rt.Pinned()
+		}
+	}
+	instructions := a.botInstructions(bot, conversationKey, onEarth)
 	// The stream policy shapes streaming response content only; the client's
 	// stream request always governs the transport.
 	streamCfg, err := a.store.StreamSettings()
@@ -132,8 +140,9 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 			scope := bottools.Scope{ExecutionID: ex.ExecutionID, AssignmentID: ex.AssignmentID, BotID: bot.ID, Alias: ex.AliasID, Service: ex.Service, Epoch: ex.Epoch, DirectChat: directChat,
 				// The client's conversation, forwarded by Tresor. Empty means this
 				// call belongs to no identifiable conversation, and a tool that
-				// needs one says so rather than acting on the whole bot.
-				ConversationKey: request.ConversationID}
+				// needs one says so rather than acting on the whole bot. Normalised
+				// here because Tresor forwards the client's raw identity verbatim.
+				ConversationKey: store.NormalizeConversationKey(request.ConversationID)}
 			toolRequest := bottools.Request{OperationID: request.OperationID, Tool: request.Tool, Arguments: request.Arguments, Reconcile: request.Reconcile}
 			if request.Tool == "TresorBotEarthList" {
 				payload, status, e := tools.ListEarthTool(r.Context(), toolRequest)

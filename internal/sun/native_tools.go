@@ -25,7 +25,10 @@ func conversationKeyForTask(task store.Task) string {
 	if json.Unmarshal(task.Input, &input) != nil {
 		return ""
 	}
-	return input.SessionID
+	// Admission already normalises the session id, so this is a no-op for a
+	// current task; it keeps a task admitted by an older binary resolving to the
+	// same pin as the key it will be looked up with.
+	return store.NormalizeConversationKey(input.SessionID)
 }
 
 func (a *Application) nativeTools() http.Handler {
