@@ -171,6 +171,7 @@ func (a *API) inputInstanceView(inst store.EnvironmentInstance, catalogue []envi
 	}
 	return map[string]any{
 		"name":            inst.Name,
+		"display_name":    inst.DisplayName,
 		"input":           inst.Environment,
 		"bot_id":          inst.BotID,
 		"enabled":         inst.Enabled,
@@ -196,9 +197,13 @@ func (a *API) getInput(w http.ResponseWriter, r *http.Request, name string) {
 }
 
 // createEnvironment adds one instance and immediately reconciles so it starts.
+//
+// The request carries the operator-facing display name, which may be anything
+// ("Discord Bot", "My CRON"); the store derives the slug identifier from it.
 func (a *API) createEnvironment(w http.ResponseWriter, r *http.Request) {
 	var q struct {
 		Name        string          `json:"name"`
+		DisplayName string          `json:"display_name"`
 		Environment string          `json:"environment"`
 		BotID       string          `json:"bot_id"`
 		Enabled     *bool           `json:"enabled"`
@@ -217,7 +222,17 @@ func (a *API) createEnvironment(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	inst, err := a.s.CreateEnvironmentInstance(store.EnvironmentInstance{Name: q.Name, Environment: q.Environment, BotID: q.BotID, Enabled: enabled, Settings: q.Settings})
+	// display_name supersedes name for new clients; name is still accepted as the
+	// display name so an older dashboard keeps working.
+	display := strings.TrimSpace(q.DisplayName)
+	if display == "" {
+		display = strings.TrimSpace(q.Name)
+	}
+	if display == "" {
+		writeErr(w, 400, "instance name is required")
+		return
+	}
+	inst, err := a.s.CreateEnvironmentInstance(store.EnvironmentInstance{DisplayName: display, Environment: q.Environment, BotID: q.BotID, Enabled: enabled, Settings: q.Settings})
 	if err != nil {
 		respond(w, nil, err)
 		return
@@ -337,10 +352,11 @@ func (a *API) officialCatalogue(ctx context.Context, catalogue []environments.En
 // updateInput applies a revisioned patch.
 func (a *API) updateInput(w http.ResponseWriter, r *http.Request, name string) {
 	var q struct {
-		Revision int64            `json:"revision"`
-		BotID    *string          `json:"bot_id"`
-		Enabled  *bool            `json:"enabled"`
-		Settings *json.RawMessage `json:"settings"`
+		Revision    int64            `json:"revision"`
+		DisplayName *string          `json:"display_name"`
+		BotID       *string          `json:"bot_id"`
+		Enabled     *bool            `json:"enabled"`
+		Settings    *json.RawMessage `json:"settings"`
 	}
 	if !decode(w, r, &q) {
 		return
@@ -356,7 +372,7 @@ func (a *API) updateInput(w http.ResponseWriter, r *http.Request, name string) {
 			return
 		}
 	}
-	inst, err := a.s.UpdateEnvironmentInstance(name, q.Revision, store.EnvironmentInstancePatch{BotID: q.BotID, Enabled: q.Enabled, Settings: q.Settings})
+	inst, err := a.s.UpdateEnvironmentInstance(name, q.Revision, store.EnvironmentInstancePatch{DisplayName: q.DisplayName, BotID: q.BotID, Enabled: q.Enabled, Settings: q.Settings})
 	if err != nil {
 		respond(w, nil, err)
 		return

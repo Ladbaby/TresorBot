@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,7 +21,14 @@ import (
 // they reference tasks by plain id, so an older binary simply ignores them.
 const environmentSchemaV1 = `
 CREATE TABLE IF NOT EXISTS environment_instances(
+  -- id is the stable internal key: a URL path segment for webhook ingress, a
+  -- directory-safe identifier in the host protocol, and the join key every
+  -- other environment table uses. It is derived from the display name and never
+  -- shown as the instance's identity in the dashboard.
   name TEXT PRIMARY KEY,
+  -- display_name is what the operator typed. It is unrestricted (spaces,
+  -- capitals, punctuation) because it is only ever a label; nothing joins on it.
+  display_name TEXT NOT NULL DEFAULT '',
   environment TEXT NOT NULL,
   bot_id TEXT NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1,
@@ -106,6 +115,15 @@ func (s *Store) InitEnvironmentsSchema() error {
 	if err := s.ensureColumn("environment_events", "reply_to", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	// Instances shipped with the operator's name doubling as the slug. Existing
+	// rows have no display name yet, so theirs starts as the slug (the closest
+	// thing to what they typed) and can be renamed later without touching it.
+	if err := s.ensureColumn("environment_instances", "display_name", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE environment_instances SET display_name=name WHERE display_name=''`); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -140,7 +158,13 @@ func (s *Store) ensureColumn(table, column, definition string) error {
 // in YAML cannot express a per-instance revision, which is what makes two
 // browser tabs editing different instances safe.
 type EnvironmentInstance struct {
-	Name        string          `json:"name"`
+	// Name is the stable internal identifier: a slug derived from the display
+	// name. It is the ingress path segment and the key every other environment
+	// table joins on, so renaming never changes it.
+	Name string `json:"name"`
+	// DisplayName is the operator-facing label. It is unrestricted and may be
+	// changed freely without touching the identifier.
+	DisplayName string          `json:"display_name,omitempty"`
 	Environment string          `json:"environment"`
 	BotID       string          `json:"bot_id"`
 	Enabled     bool            `json:"enabled"`
@@ -152,14 +176,20 @@ type EnvironmentInstance struct {
 
 // EnvironmentInstancePatch is a partial edit. A nil field is left unchanged.
 type EnvironmentInstancePatch struct {
-	BotID    *string
-	Enabled  *bool
-	Settings *json.RawMessage
+	DisplayName *string
+	BotID       *string
+	Enabled     *bool
+	Settings    *json.RawMessage
 }
 
 var ErrEnvironmentNotFound = errors.New("environment instance not found")
 
-const maxEnvironmentInstanceName = 64
+const (
+	maxEnvironmentInstanceName  = 64
+	maxEnvironmentDisplayName   = 120
+	environmentIDSlugLimit      = 48
+	environmentIDSuffixAttempts = 100
+)
 
 func validEnvironmentInstanceName(name string) bool {
 	if name == "" || len(name) > maxEnvironmentInstanceName {
@@ -176,14 +206,59 @@ func validEnvironmentInstanceName(name string) bool {
 	return true
 }
 
-// CreateEnvironmentInstance adds one instance. The name is the operator's choice and is
-// also the ingress path segment, so it is validated as a slug.
+// slugifyInstanceName reduces any operator-facing text to the identifier
+// alphabet: lowercase letters and digits, with runs of everything else
+// collapsed to one dash. Underscores become dashes too, so "My_Bot" and
+// "My Bot" cannot quietly share an identity.
+func slugifyInstanceName(value string) string {
+	var b strings.Builder
+	pendingDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(value)) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			if pendingDash && b.Len() > 0 {
+				b.WriteByte('-')
+			}
+			pendingDash = false
+			b.WriteRune(r)
+		} else if b.Len() > 0 {
+			pendingDash = true
+		}
+		if b.Len() >= environmentIDSlugLimit {
+			break
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
+}
+
+// displayNameOf returns the operator-facing label, falling back to the
+// identifier for rows written before display names existed.
+func displayNameOf(inst EnvironmentInstance) string {
+	if name := strings.TrimSpace(inst.DisplayName); name != "" {
+		return name
+	}
+	return inst.Name
+}
+
+// CreateEnvironmentInstance adds one instance.
+//
+// The identifier is derived from the display name rather than demanded from
+// the operator: a name like "Discord Bot" becomes the id "discord-bot", and a
+// collision becomes "discord-bot-2". The id is what appears in URLs and tool
+// names, so it must stay a slug; the display name is only ever a label.
 func (s *Store) CreateEnvironmentInstance(in EnvironmentInstance) (EnvironmentInstance, error) {
-	if !validEnvironmentInstanceName(in.Name) {
+	display := strings.TrimSpace(in.DisplayName)
+	if display == "" {
+		display = strings.TrimSpace(in.Name)
+	}
+	if display == "" || len(display) > maxEnvironmentDisplayName {
 		return EnvironmentInstance{}, ErrInvalid
 	}
 	if in.Environment == "" || len(in.Environment) > 64 || in.BotID == "" {
 		return EnvironmentInstance{}, ErrInvalid
+	}
+	name := in.Name
+	if !validEnvironmentInstanceName(name) {
+		name = ""
 	}
 	settings := in.Settings
 	if len(settings) == 0 {
@@ -206,10 +281,44 @@ func (s *Store) CreateEnvironmentInstance(in EnvironmentInstance) (EnvironmentIn
 	if exists != 1 {
 		return EnvironmentInstance{}, ErrNotFound
 	}
-	if _, err = tx.Exec(`INSERT INTO environment_instances(name,environment,bot_id,enabled,settings) VALUES(?,?,?,?,?)`, in.Name, in.Environment, in.BotID, in.Enabled, string(settings)); err != nil {
+	if name != "" {
+		// An explicit id (a bot-created job already derived one) is kept exactly;
+		// a duplicate is a conflict rather than something to rename silently.
+		if err = tx.QueryRow(`SELECT COUNT(*) FROM environment_instances WHERE name=?`, name).Scan(&exists); err != nil {
+			return EnvironmentInstance{}, err
+		}
+		if exists != 0 {
+			return EnvironmentInstance{}, ErrConflict
+		}
+	} else {
+		base := slugifyInstanceName(display)
+		if base == "" {
+			base = slugifyInstanceName(in.Environment)
+		}
+		if base == "" {
+			base = "instance"
+		}
+		for attempt := 0; attempt < environmentIDSuffixAttempts; attempt++ {
+			candidate := base
+			if attempt > 0 {
+				candidate = fmt.Sprintf("%s-%d", base, attempt+1)
+			}
+			if err = tx.QueryRow(`SELECT COUNT(*) FROM environment_instances WHERE name=?`, candidate).Scan(&exists); err != nil {
+				return EnvironmentInstance{}, err
+			}
+			if exists == 0 {
+				name = candidate
+				break
+			}
+		}
+		if name == "" {
+			return EnvironmentInstance{}, fmt.Errorf("%w: no free identifier for %q", ErrInvalid, display)
+		}
+	}
+	if _, err = tx.Exec(`INSERT INTO environment_instances(name,display_name,environment,bot_id,enabled,settings) VALUES(?,?,?,?,?,?)`, name, display, in.Environment, in.BotID, in.Enabled, string(settings)); err != nil {
 		return EnvironmentInstance{}, err
 	}
-	out, err := getEnvironmentInstance(tx, in.Name)
+	out, err := getEnvironmentInstance(tx, name)
 	if err != nil {
 		return EnvironmentInstance{}, err
 	}
@@ -219,14 +328,15 @@ func (s *Store) CreateEnvironmentInstance(in EnvironmentInstance) (EnvironmentIn
 func getEnvironmentInstance(q querier, name string) (EnvironmentInstance, error) {
 	var in EnvironmentInstance
 	var settings string
-	err := q.QueryRow(`SELECT name,environment,bot_id,enabled,settings,revision,COALESCE(created_at,''),COALESCE(updated_at,'') FROM environment_instances WHERE name=?`, name).
-		Scan(&in.Name, &in.Environment, &in.BotID, &in.Enabled, &settings, &in.Revision, &in.CreatedAt, &in.UpdatedAt)
+	err := q.QueryRow(`SELECT name,COALESCE(display_name,''),environment,bot_id,enabled,settings,revision,COALESCE(created_at,''),COALESCE(updated_at,'') FROM environment_instances WHERE name=?`, name).
+		Scan(&in.Name, &in.DisplayName, &in.Environment, &in.BotID, &in.Enabled, &settings, &in.Revision, &in.CreatedAt, &in.UpdatedAt)
 	if err == sql.ErrNoRows {
 		return in, ErrEnvironmentNotFound
 	}
 	if err != nil {
 		return in, err
 	}
+	in.DisplayName = displayNameOf(in)
 	in.Settings = json.RawMessage(settings)
 	return in, nil
 }
@@ -283,6 +393,14 @@ func (s *Store) UpdateEnvironmentInstance(name string, revision int64, patch Env
 		return EnvironmentInstance{}, ErrConflict
 	}
 	botID, enabled, settings := current.BotID, current.Enabled, current.Settings
+	display := current.DisplayName
+	if patch.DisplayName != nil {
+		trimmed := strings.TrimSpace(*patch.DisplayName)
+		if trimmed == "" || len(trimmed) > maxEnvironmentDisplayName {
+			return EnvironmentInstance{}, ErrInvalid
+		}
+		display = trimmed
+	}
 	if patch.BotID != nil {
 		var exists int
 		if err = tx.QueryRow(`SELECT COUNT(*) FROM bots WHERE id=? AND deleted=0`, *patch.BotID).Scan(&exists); err != nil {
@@ -302,7 +420,7 @@ func (s *Store) UpdateEnvironmentInstance(name string, revision int64, patch Env
 		}
 		settings = *patch.Settings
 	}
-	if _, err = tx.Exec(`UPDATE environment_instances SET bot_id=?,enabled=?,settings=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?`, botID, enabled, string(settings), name); err != nil {
+	if _, err = tx.Exec(`UPDATE environment_instances SET display_name=?,bot_id=?,enabled=?,settings=?,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?`, display, botID, enabled, string(settings), name); err != nil {
 		return EnvironmentInstance{}, err
 	}
 	out, err := getEnvironmentInstance(tx, name)

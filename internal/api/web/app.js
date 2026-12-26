@@ -1307,8 +1307,8 @@ async function tabEnvironments() {
 
     const rows = () => instances.map(i => ({
         key: i.name,
-        title: i.name,
-        sub: i.input + (bots.find(b => b.id === i.bot_id) ? ' · ' + (bots.find(b => b.id === i.bot_id).name) : ''),
+        title: i.display_name || i.name,
+        sub: (i.display_name && i.display_name !== i.name ? i.name + ' · ' : '') + i.input + (bots.find(b => b.id === i.bot_id) ? ' · ' + (bots.find(b => b.id === i.bot_id).name) : ''),
         on: i.enabled !== false,
     }));
 
@@ -1340,6 +1340,16 @@ async function tabEnvironments() {
 // Which instance the tab has selected.
 let selectedEnvironment = '';
 
+// deriveInstanceID mirrors Sun's slug rule closely enough to preview the id as
+// the operator types. The server remains authoritative; a collision appends -2.
+function deriveInstanceID(value) {
+    return String(value || '').toLowerCase().trim()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48)
+        .replace(/-+$/g, '');
+}
+
 // openAddInstance is the creation flow, in a pane rather than inline: it is a
 // one-off conversation with its own settings form, and leaving it open in the
 // tab pushed the actual instances below the fold.
@@ -1357,6 +1367,14 @@ function openAddInstance(data, catalogue, bots) {
         }
 
         const nameIn = field(body, 'Instance name', '');
+        nameIn.placeholder = 'e.g. Discord Bot';
+        nameIn.title = 'Free choice. Sun derives a lowercase id from it for URLs and tool names.';
+        const idHint = el('p', '', 'hint');
+        nameIn.oninput = () => {
+            const slug = deriveInstanceID(nameIn.value);
+            idHint.textContent = slug ? 'Internal id: ' + slug + ' — used in webhook URLs and tool names.' : '';
+        };
+        body.append(idHint);
         const envOptions = catalogue.map(i => ({
             label: i.name + (i.version ? ' ' + i.version : '') + (i.healthy === false ? ' (broken)' : ''),
             value: i.name,
@@ -1392,14 +1410,14 @@ function openAddInstance(data, catalogue, bots) {
             if (!nameIn.value.trim()) throw new Error('Enter an instance name.');
             const settings = {};
             for (const [key, entry] of Object.entries(fields)) collectOne(settings, key, entry);
-            await send('/environments', 'POST', {
-                name: nameIn.value.trim(),
+            const created = await send('/environments', 'POST', {
+                display_name: nameIn.value.trim(),
                 environment: envPick.value,
                 bot_id: botPick.value,
                 enabled: true,
                 settings,
             });
-            selectedEnvironment = nameIn.value.trim();
+            selectedEnvironment = created.name || '';
             say('Instance added');
             done();
             render();
@@ -1470,7 +1488,24 @@ function inputCard(inst, bots) {
 
     /* Header: name, the switch, and delete -------------------------------- */
     const head = el('div', null, 'detail-header');
-    head.append(el('h2', inst.name));
+    const titleIn = el('input', null, 'detail-edit-name');
+    titleIn.value = inst.display_name || inst.name;
+    titleIn.title = 'Display name (free choice; the internal id stays the same)';
+    titleIn.onblur = withBusy(titleIn, async () => {
+        const next = titleIn.value.trim();
+        if (!next || next === (inst.display_name || inst.name)) { titleIn.value = inst.display_name || inst.name; return; }
+        try {
+            const res = await send(path, 'PUT', { revision: inst.revision, display_name: next });
+            inst.display_name = res.display_name || next;
+            inst.revision = res.revision !== undefined ? res.revision : inst.revision;
+            say('Name saved');
+            render();
+        } catch (e) {
+            say(e.message, true);
+            titleIn.value = inst.display_name || inst.name;
+        }
+    });
+    head.append(titleIn);
     const headActions = el('div', null, 'header-actions');
     const toggle = el('label', null, 'ds-toggle');
     toggle.title = inst.enabled ? 'Enabled — click to disable' : 'Disabled — click to enable';
@@ -1493,9 +1528,9 @@ function inputCard(inst, bots) {
     const del = el('button', '🗑', 'detail-delete');
     del.type = 'button';
     del.title = 'Delete this instance';
-    del.setAttribute('aria-label', 'Delete instance ' + inst.name);
+    del.setAttribute('aria-label', 'Delete instance ' + (inst.display_name || inst.name));
     del.onclick = withBusy(del, async () => {
-        if (!confirm('Delete instance ' + inst.name + '? Events already received and their tasks are kept.')) return;
+        if (!confirm('Delete instance ' + (inst.display_name || inst.name) + '? Events already received and their tasks are kept.')) return;
         await req(path, { method: 'DELETE' });
         say('Instance deleted');
         selectedEnvironment = '';
@@ -1510,6 +1545,7 @@ function inputCard(inst, bots) {
     for (const [label, value] of [
         ['Environment', inst.input],
         ['Bot', bot ? bot.name + ' (' + bot.alias + ')' : 'another bot'],
+        ['Internal id', inst.name],
         ['Created', since(inst.created_at) || 'Unknown'],
     ]) {
         const f = el('div', null, 'fact');

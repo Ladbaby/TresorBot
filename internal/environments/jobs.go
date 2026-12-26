@@ -141,6 +141,7 @@ func (m *Manager) CreateJob(ctx context.Context, parent string, botID string, sp
 	}
 	instance, err := m.Store.CreateEnvironmentInstance(store.EnvironmentInstance{
 		Name:        name,
+		DisplayName: name,
 		Environment: parentInstance.Environment,
 		BotID:       botID,
 		Enabled:     true,
