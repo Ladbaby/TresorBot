@@ -1447,7 +1447,9 @@ function newSettingField(parent, d, current) {
     }
 
     let tag = 'input';
-    if (d.type === 'string_list') tag = 'textarea';
+    // A string declared multiline is a prompt or template, which newlines belong
+    // in; without the hint it stays a one-line input like every other string.
+    if (d.type === 'string_list' || (d.type === 'string' && d.multiline)) tag = 'textarea';
 
     let value = '';
     if (d.type === 'string_list') value = Array.isArray(current) ? current.join('\n') : (current || '');

@@ -40,6 +40,11 @@ type Descriptor struct {
 	// to a log: tokens, passwords and signing secrets. It changes nothing about
 	// validation, only about how the value is reported.
 	Sensitive bool `json:"sensitive,omitempty"`
+	// Multiline asks a dashboard to render a string setting as a text area rather
+	// than a single-line input. It is a rendering hint only, like Sensitive: the
+	// value is still an ordinary string, and a host that ignores the flag merely
+	// shows the field less comfortably.
+	Multiline bool `json:"multiline,omitempty"`
 }
 
 // Validate checks one setting descriptor.
