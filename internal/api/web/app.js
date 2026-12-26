@@ -1684,7 +1684,7 @@ function conversationsSection(inst) {
     const labelIn = field(addRow, 'Label (optional)', '');
     const addBtn = btn(addRow, 'Allow', async () => {
         if (!idIn.value.trim()) throw new Error('Enter a chat id.');
-        await send(path, { conversation: idIn.value.trim(), label: labelIn.value.trim() });
+        await send(path, 'POST', { conversation: idIn.value.trim(), label: labelIn.value.trim() });
         idIn.value = '';
         labelIn.value = '';
         await reload();
