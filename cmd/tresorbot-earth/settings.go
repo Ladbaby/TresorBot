@@ -142,11 +142,25 @@ func (s *settingsState) advertisedAdapters(ctx context.Context) ([]contracts.Run
 	out := make([]contracts.RunnerAdapter, 0, len(list))
 	for _, a := range list {
 		out = append(out, contracts.RunnerAdapter{
-			Name:        a.Name,
-			Version:     a.Version,
-			DisplayName: a.DisplayName,
-			Healthy:     a.Healthy,
+			Name:         a.Name,
+			Version:      a.Version,
+			DisplayName:  a.DisplayName,
+			Healthy:      a.Healthy,
+			Capabilities: a.Capabilities,
 		})
 	}
 	return out, nil
+}
+
+// Steer delivers a mid-run update to one running assignment on this Earth.
+//
+// The pool is reached, not the executor wrapper: the live session belongs to
+// the pool for the whole Earth process, and the settings snapshot a turn was
+// launched with does not own it.
+func (s *settingsState) Steer(ctx context.Context, assignmentID, text string) error {
+	pool := s.pool()
+	if pool == nil {
+		return errors.New("agent adapters are not configured")
+	}
+	return pool.Steer(ctx, assignmentID, text)
 }

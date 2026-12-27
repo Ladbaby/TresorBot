@@ -32,6 +32,7 @@ const (
 	MethodReload       = "host/reload"
 	MethodSessionOpen  = "session/open"
 	MethodPrompt       = "session/prompt"
+	MethodSteer        = "session/steer"
 	MethodCancel       = "session/cancel"
 	MethodSessionClose = "session/close"
 	MethodShutdown     = "host/shutdown"
@@ -167,6 +168,21 @@ type PromptParams struct {
 // PromptResult reports whether the agent accepted the turn. Acceptance is not
 // completion: the turn ends with a settled notification.
 type PromptResult struct {
+	Accepted bool `json:"accepted"`
+}
+
+// SteerParams delivers an update to a turn that is still running. It is not a
+// new turn: the adapter is expected to fold the text into the work in progress
+// and the turn still settles once, on the same schedule it would have anyway.
+type SteerParams struct {
+	SessionID string `json:"session_id"`
+	Text      string `json:"text"`
+}
+
+// SteerResult reports whether the adapter queued the update. A session that
+// already settled refuses, which the caller treats as "too late" rather than
+// as a failure of the run.
+type SteerResult struct {
 	Accepted bool `json:"accepted"`
 }
 

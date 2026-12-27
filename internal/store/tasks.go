@@ -137,6 +137,58 @@ func (s *Store) GetTask(id string) (Task, error) {
 	}
 	return t, s.describe(&t)
 }
+
+// RunningChild is a delegated child whose live execution a steer can reach.
+type RunningChild struct {
+	Child   Task
+	Parent  Task
+	Runner  string
+	Adapter string
+}
+
+// RunningDelegatedChild resolves a child task and the live execution it is
+// running in, so a caller can tell an authorized steer from a stale id.
+//
+// The runner and adapter come from the pool's own view of the world: the runner
+// is the one the current assignment was made on, the adapter the snapshot was
+// frozen with (or the bot row, for a child that has not been claimed yet). A
+// child that is queued has no assignment, and steering it is refused by the
+// caller because there is no session to reach yet.
+func (s *Store) RunningDelegatedChild(childID string) (RunningChild, error) {
+	child, err := s.GetTask(childID)
+	if err != nil {
+		return RunningChild{}, err
+	}
+	if child.ParentID == "" {
+		return RunningChild{}, ErrNotFound
+	}
+	parent, err := s.GetTask(child.ParentID)
+	if err != nil {
+		return RunningChild{}, err
+	}
+	running := RunningChild{Child: child, Parent: parent}
+	if child.AssignmentID != "" {
+		if err = s.db.QueryRow(`SELECT runner_id FROM assignments WHERE id=?`, child.AssignmentID).Scan(&running.Runner); err != nil {
+			return RunningChild{}, err
+		}
+	}
+	var admitted Bot
+	if json.Unmarshal(child.Snapshot, &admitted) == nil {
+		running.Adapter = admitted.Adapter
+	}
+	return running, nil
+}
+
+// IsDelegatedChild reports whether the task was admitted as somebody's
+// delegated child, which is the only kind of task a steer may address.
+func (s *Store) IsDelegatedChild(childID string) (bool, error) {
+	var n int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM task_dependencies WHERE child_id=?`, childID).Scan(&n); err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func (s *Store) ClaimTask(id, runner string) (Assignment, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -189,8 +241,20 @@ func claimTask(tx *sql.Tx, id, runner string) (Assignment, error) {
 			return Assignment{}, ErrDisabled
 		}
 	}
+	// Per-bot FIFO applies within a lane, not across both: chat turns are
+	// answered by Sun's local worker when chat is on, while cron ticks, webhooks
+	// and other non-chat work run on an Earth. Taking one lane's queue position
+	// from the other would let a queued chat turn block an Earth task forever
+	// (and vice versa), so each lane only waits on earlier queued work of its
+	// own shape. Two chat turns in one conversation remain strictly ordered.
 	var earlier int
-	if err = tx.QueryRow(`SELECT COUNT(*) FROM tasks t JOIN task_order o ON o.task_id=t.id WHERE t.bot_id=? AND t.state='queued' AND o.position<?`, t.BotID, t.QueueOrder).Scan(&earlier); err != nil {
+	earlierQuery := `SELECT COUNT(*) FROM tasks t JOIN task_order o ON o.task_id=t.id WHERE t.bot_id=? AND t.state='queued' AND o.position<?`
+	if isChatTurn(t.Input) {
+		earlierQuery += ` AND ` + chatTurnShapeSQL
+	} else {
+		earlierQuery += ` AND NOT (` + chatTurnShapeSQL + `)`
+	}
+	if err = tx.QueryRow(earlierQuery, t.BotID, t.QueueOrder).Scan(&earlier); err != nil {
 		return Assignment{}, err
 	}
 	if earlier > 0 {

@@ -30,9 +30,14 @@ import (
 const followUpBatch = 10
 
 type followUpPump struct {
-	store    *store.Store
-	intake   *environments.Intake
-	logf     func(string, ...any)
+	store  *store.Store
+	intake *environments.Intake
+	logf   func(string, ...any)
+	// direct queues a result whose parent is a direct conversation rather than an
+	// environment turn. Nil means this process cannot reach those conversations
+	// (no environments configured), in which case a direct parent is reported as
+	// having no conversation exactly as before.
+	direct   func(botID, conversationKey, childID, text string) error
 	wake     chan struct{}
 	done     chan struct{}
 	stop     context.CancelFunc
@@ -40,15 +45,18 @@ type followUpPump struct {
 	inflight sync.Mutex
 }
 
+// newFollowUpPump builds the pump. intake may be nil in a deployment with no
+// environments: a delegated result for a direct conversation is then still
+// queued for the next request, which is the only route such a conversation has.
 func newFollowUpPump(s *store.Store, intake *environments.Intake, logf func(string, ...any)) *followUpPump {
 	if logf == nil {
 		logf = log.Printf
 	}
-	if s == nil || intake == nil {
+	if s == nil {
 		return nil
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	p := &followUpPump{store: s, intake: intake, logf: logf, wake: make(chan struct{}, 1), done: make(chan struct{}), stop: stop}
+	p := &followUpPump{store: s, intake: intake, logf: logf, direct: s.AddPendingFollowUp, wake: make(chan struct{}, 1), done: make(chan struct{}), stop: stop}
 	go p.run(ctx)
 	return p
 }
@@ -158,9 +166,27 @@ func (p *followUpPump) deliver(c store.SettledChild) (bool, error) {
 		return false, fmt.Errorf("load parent event: %w", err)
 	}
 	if !ok {
-		// The parent was not asked from an environment (for example a dispatched
-		// job), so there is no chat to answer into.
-		return true, p.mark(c.ChildID, "parent has no conversation")
+		// A direct conversation (a chat client reaching Sun through Tresor) has no
+		// ledger row and no server-side turn to append. Its transcript belongs to
+		// the client, which sends it whole on the next request, so the result waits
+		// in the pending queue and is injected into that request before the
+		// person's own message.
+		key := store.ConversationKeyForTask(parent)
+		if key == "" || p.direct == nil {
+			return true, p.mark(c.ChildID, "parent has no conversation")
+		}
+		text := followUpText(parent, child)
+		if text == "" {
+			return true, p.mark(c.ChildID, "child produced nothing to report")
+		}
+		if err := p.direct(parent.BotID, key, c.ChildID, text); err != nil {
+			return false, fmt.Errorf("queue follow-up: %w", err)
+		}
+		if err := p.mark(c.ChildID, "queued for direct chat"); err != nil {
+			return false, err
+		}
+		p.logf("follow-up: queued result of child %s for the next turn of bot %s", shortID(c.ChildID), parent.BotID)
+		return true, nil
 	}
 	var route environments.Route
 	if event.ReplyTo != "" {
@@ -168,7 +194,7 @@ func (p *followUpPump) deliver(c store.SettledChild) (bool, error) {
 			return false, fmt.Errorf("parent reply route: %w", err)
 		}
 	}
-	if route.Conversation == "" {
+	if route.Conversation == "" || p.intake == nil {
 		return true, p.mark(c.ChildID, "parent has no conversation")
 	}
 
@@ -258,4 +284,20 @@ func shortID(id string) string {
 		return id[:8]
 	}
 	return id
+}
+
+// childSettled reports whether a delegation tool result already carries the
+// child's final outcome, so the sender must not be told the same thing a second
+// time by the follow-up pump. A still-running child answers with "accepted",
+// which is the one payload that leaves the follow-up owed.
+func childSettled(payload any) bool {
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	switch m["status"] {
+	case "completed", "failed", "cancelled", "needs_attention":
+		return true
+	}
+	return false
 }

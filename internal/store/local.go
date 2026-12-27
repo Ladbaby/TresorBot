@@ -6,6 +6,36 @@ import (
 	"time"
 )
 
+// chatTurnShapeSQL matches task inputs that carry a chat transcript: the shape
+// conversation turns are admitted with (input, bridge chat). A scheduled tick,
+// a webhook event without a reply route and a delegated child have only a text
+// body, so they are NOT local chat work -- they need an Earth and its tools.
+// Every claim path uses this predicate, so "a turn Sun can answer locally" has
+// exactly one definition.
+//
+// It must evaluate to 0 or 1, never NULL: SQL's three-valued logic would drop
+// non-chat rows from a NOT(...) filter and let them bypass the FIFO check.
+// json_type and json_array_length both return NULL for a missing path, so the
+// comparison is coalesced, and json_valid gates the call so one malformed row
+// cannot break the whole query.
+const chatTurnShapeSQL = `(CASE WHEN json_valid(t.input) THEN COALESCE(json_type(t.input,'$.chat.messages')='array' AND json_array_length(t.input,'$.chat.messages')>0, 0) ELSE 0 END)=1`
+
+// isChatTurn mirrors chatTurnShapeSQL in Go for the guards that already hold
+// the task row. The SQL predicate cannot be used on a single value without a
+// query, and the two must agree: a disagreement would let one claim path hand
+// a turn to the local worker that another withholds from an Earth.
+func isChatTurn(input []byte) bool {
+	var payload struct {
+		Chat struct {
+			Messages []json.RawMessage `json:"messages"`
+		} `json:"chat"`
+	}
+	if json.Unmarshal(input, &payload) != nil {
+		return false
+	}
+	return len(payload.Chat.Messages) > 0
+}
+
 // ErrNotClaimable reports that a task is not in a state Sun can execute itself.
 // It is distinct from ErrNotFound so a caller can tell "this task is someone
 // else's" from "no such task" without reading the row.
@@ -50,11 +80,23 @@ func (s *Store) ClaimLocal(taskID string) (Task, error) {
 	if t.ParentID != "" {
 		return Task{}, ErrNotClaimable
 	}
-	// Per-bot FIFO: an earlier queued task for this bot must not be overtaken,
-	// or two replies could arrive out of order in one conversation.
+	// Only a chat transcript is something Sun can answer itself. A scheduled tick,
+	// a webhook event or any other environment event carries a text body without
+	// a chat array; handing it to the local worker failed it within a second as
+	// "unreadable_turn" while the Earth it needed never saw it. Those stay queued
+	// for the dispatcher.
+	if !isChatTurn(t.Input) {
+		return Task{}, ErrNotClaimable
+	}
+	// Per-bot FIFO among locally answered chat turns: an earlier queued chat turn
+	// for this bot must not be overtaken, or two replies could arrive out of order
+	// in one conversation. Non-chat work for the same bot belongs to an Earth and
+	// must not block chat answers.
 	var earlier int
 	if err = tx.QueryRow(`SELECT COUNT(*) FROM tasks t JOIN task_order o ON o.task_id=t.id
 		WHERE t.bot_id=? AND t.state='queued' AND t.id<>?
+		  AND COALESCE(t.target_runner_id,'')='' AND COALESCE(t.parent_id,'')=''
+		  AND `+chatTurnShapeSQL+`
 		  AND o.position < (SELECT position FROM task_order WHERE task_id=?)`,
 		t.BotID, taskID, taskID).Scan(&earlier); err != nil {
 		return Task{}, err
@@ -115,11 +157,13 @@ func (s *Store) SettleLocal(taskID, state string, result json.RawMessage) error 
 	return tx.Commit()
 }
 
-// QueuedLocalTasks returns queued, unpinned tasks for one bot, oldest first.
+// QueuedLocalTasks returns queued, unpinned chat turns for one bot, oldest first.
 //
 // The dispatch loop uses this to find chat turns Sun should answer itself. A
 // task pinned to a runner is excluded: pinning is an explicit request for that
-// machine.
+// machine. Only chat transcripts are eligible: a scheduled tick or a webhook
+// event belongs to an Earth, and claiming it here failed it as an unreadable
+// turn instead of letting the bot run it.
 func (s *Store) QueuedLocalTasks(botID string, limit int) ([]Task, error) {
 	if botID == "" || limit <= 0 || limit > 100 {
 		return nil, ErrInvalid
@@ -134,7 +178,7 @@ func (s *Store) QueuedLocalTasks(botID string, limit int) ([]Task, error) {
 	// nowhere to go.
 	rows, err := s.db.Query(`SELECT t.id FROM tasks t JOIN task_order o ON o.task_id=t.id
 		WHERE t.bot_id=? AND t.state='queued' AND COALESCE(t.target_runner_id,'')=''
-		  AND COALESCE(t.parent_id,'')=''
+		  AND COALESCE(t.parent_id,'')='' AND `+chatTurnShapeSQL+`
 		ORDER BY o.position LIMIT ?`, botID, limit)
 	if err != nil {
 		return nil, err

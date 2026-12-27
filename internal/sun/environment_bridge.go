@@ -270,6 +270,22 @@ func (b *environmentBridge) callManaged(ctx context.Context, botID string, entry
 // permanent absence rather than a misconfiguration.
 func (a *Application) newTools() *bottools.Handler {
 	handler := bottools.New(a.store, a.memory)
+	// A steer is delivered to the live execution on the Earth that owns it, so
+	// the tool surface reaches the same hub the dispatcher uses. The hook is set
+	// once here; the hub itself is replaced only by a restart, not by pairing.
+	handler.WithSteer(func(ctx context.Context, child store.Task, text string) error {
+		if a.hub == nil {
+			return store.ErrNotFound
+		}
+		info, err := a.store.RunningDelegatedChild(child.ID)
+		if err != nil {
+			return err
+		}
+		if info.Runner == "" || child.AssignmentID == "" {
+			return store.ErrNotFound
+		}
+		return a.hub.Steer(ctx, info.Runner, child.AssignmentID, child.Epoch, text)
+	})
 	if a.environments != nil {
 		if a.bridge == nil {
 			a.bridge = &environmentBridge{app: a}

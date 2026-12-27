@@ -334,6 +334,33 @@ func (h *Host) Prompt(ctx context.Context, sessionID, text string) error {
 	return nil
 }
 
+// Steer delivers an update to a running session.
+//
+// It is a control message, so it must never kill the host the way a failed
+// cancel does: a steer that arrives after the turn finished is a stale message,
+// not a wedged agent. The caller reads the returned error as "not delivered"
+// and the run continues on its own.
+func (h *Host) Steer(ctx context.Context, sessionID, text string) error {
+	c := h.current()
+	if c == nil {
+		return ErrClosed
+	}
+	steerCtx, cancel := context.WithTimeout(ctx, h.cfg.CancelTimeout)
+	defer cancel()
+	raw, err := c.call(steerCtx, MethodSteer, SteerParams{SessionID: sessionID, Text: text})
+	if err != nil {
+		return err
+	}
+	var out SteerResult
+	if err = json.Unmarshal(raw, &out); err != nil {
+		return err
+	}
+	if !out.Accepted {
+		return errors.New("agent did not accept the steer message")
+	}
+	return nil
+}
+
 // Cancel asks one session to stop. If the host does not acknowledge within the
 // cancel timeout the whole process is killed, because a wedged session cannot be
 // isolated from its siblings.

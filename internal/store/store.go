@@ -58,7 +58,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 15
+const supportedSchema = 16
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -276,6 +276,22 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration 15: %w", err)
 		}
 		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(15)`); err != nil {
+			return err
+		}
+	}
+	if version < 16 {
+		// A direct conversation has no turn of its own on Sun: the client owns the
+		// transcript and sends it whole on every request. A delegated result for
+		// such a conversation therefore waits here until the next request and is
+		// injected into that request before the person's own message. Rows are
+		// one-shot: delivered_at records the pass that handed them to a decision.
+		if _, err = tx.Exec(`CREATE TABLE pending_followups(id TEXT PRIMARY KEY,bot_id TEXT NOT NULL REFERENCES bots(id),conversation_key TEXT NOT NULL,child_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),text TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,delivered_at TEXT)`); err != nil {
+			return fmt.Errorf("migration 16: %w", err)
+		}
+		if _, err = tx.Exec(`CREATE INDEX pending_followups_lookup ON pending_followups(bot_id,conversation_key) WHERE delivered_at IS NULL`); err != nil {
+			return fmt.Errorf("migration 16: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(16)`); err != nil {
 			return err
 		}
 	}

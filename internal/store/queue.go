@@ -185,13 +185,34 @@ func (s *Store) AbandonTask(id string, confirmed bool) error {
 
 // ClaimNext only claims durable work; a transport must actually send the assignment.
 func (s *Store) ClaimNext(botID, runnerID string) (Assignment, error) {
+	return s.claimNext(botID, runnerID, false)
+}
+
+// ClaimNextNonChat claims the oldest queued task for a bot that is NOT a chat
+// turn Sun answers itself.
+//
+// A bot whose chat Sun answers locally can still receive non-chat work: a cron
+// tick, a webhook event, a delegated child. That work needs an Earth and its
+// tools, so it must stay dispatchable. Skipping the whole bot left it queued
+// forever while local chat tried to answer it and failed it as an
+// unreadable_turn.
+func (s *Store) ClaimNextNonChat(botID, runnerID string) (Assignment, error) {
+	return s.claimNext(botID, runnerID, true)
+}
+
+func (s *Store) claimNext(botID, runnerID string, nonChatOnly bool) (Assignment, error) {
 	tx, e := s.db.Begin()
 	if e != nil {
 		return Assignment{}, e
 	}
 	defer tx.Rollback()
+	query := `SELECT t.id FROM tasks t JOIN task_order o ON o.task_id=t.id WHERE t.bot_id=? AND t.state='queued'`
+	if nonChatOnly {
+		query += ` AND NOT (` + chatTurnShapeSQL + `)`
+	}
+	query += ` ORDER BY o.position LIMIT 1`
 	var id string
-	e = tx.QueryRow(`SELECT t.id FROM tasks t JOIN task_order o ON o.task_id=t.id WHERE bot_id=? AND state='queued' ORDER BY o.position LIMIT 1`, botID).Scan(&id)
+	e = tx.QueryRow(query, botID).Scan(&id)
 	if e == sql.ErrNoRows {
 		return Assignment{}, ErrNotFound
 	}
@@ -232,25 +253,26 @@ func (s *Store) ClaimNextForRunner(runnerID string, localBots ...string) (Assign
 		return Assignment{}, e
 	}
 	defer tx.Rollback()
-	// A bot whose chat Sun answers itself is excluded here, but only for its
-	// unpinned turns. Without this, its queued chat turn matches
-	// "target_runner_id IS NULL" and an Earth claims it, producing a second,
-	// contradictory answer to a message Sun is already answering. A task pinned to
-	// this runner must still be claimable: pinning is an explicit request for this
-	// machine (SendToEarth), and excluding it would leave the task queued forever.
+	// A bot whose chat Sun answers itself is only withheld from its chat turns
+	// here. Without this, its queued chat turn matches "target_runner_id IS NULL"
+	// and an Earth claims it, producing a second, contradictory answer to a
+	// message Sun is already answering. The withheld set is narrow on purpose:
+	// a scheduled tick, a webhook event or any other non-chat task of the same
+	// bot is Earth work. Excluding every task of a local bot left cron and
+	// webhook work queued forever while local chat claimed it and failed it as
+	// an unreadable turn. A task pinned to this runner is never withheld:
+	// pinning is an explicit request for this machine.
 	query := `SELECT t.id FROM tasks t JOIN task_order o ON o.task_id=t.id
 		WHERE t.state='queued' AND (t.target_runner_id=? OR t.target_runner_id IS NULL)`
 	args := []any{runnerID}
 	if len(localBots) > 0 {
 		placeholders := "?" + strings.Repeat(",?", len(localBots)-1)
-		// Only top-level, unpinned chat turns are withheld from runners. Delegated
-		// children are excluded too, but by parent_id: a child is work the sender
-		// asked an Earth to do, and it is routinely unpinned because an unpinned
-		// child follows the bot's default runner. Without the parent_id clause a
-		// child of a Sun-answered bot matched this exclusion and was also skipped
-		// by local chat (which refuses children) -- so nothing claimed it and the
-		// sending turn waited forever on work that had not started.
-		query += ` AND NOT (t.target_runner_id IS NULL AND COALESCE(t.parent_id,'')='' AND t.bot_id IN (` + placeholders + `))`
+		// Only top-level, unpinned CHAT turns are withheld from runners. Delegated
+		// children are work the sender asked an Earth to do, and are routinely
+		// unpinned because an unpinned child follows the bot's default runner. The
+		// chat-shape predicate is what keeps cron/webhook events dispatchable:
+		// they belong to the bot too, but Sun's local chat cannot run them.
+		query += ` AND NOT (t.target_runner_id IS NULL AND COALESCE(t.parent_id,'')='' AND t.bot_id IN (` + placeholders + `) AND ` + chatTurnShapeSQL + `)`
 		for _, id := range localBots {
 			args = append(args, id)
 		}

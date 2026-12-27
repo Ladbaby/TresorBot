@@ -58,8 +58,32 @@ func (a *Application) botDecision(bot store.Bot, clientFormat, conversationKey s
 	// The codec names the wire format the client actually spoke: the gateway
 	// validates it against the route it is serving, so announcing chat for an
 	// anthropic or gemini client would be rejected outright.
-	return map[string]any{"kind": "managedTools", "service": "local", "codec": codecForClientFormat(clientFormat), "instructions": instructions, "tools": definitions,
-		"stream": map[string]any{"heartbeat": streamCfg.Heartbeat, "show_intermediate": streamCfg.ShowIntermediate, "activity": streamCfg.Activity}}, nil
+	decision := map[string]any{"kind": "managedTools", "service": "local", "codec": codecForClientFormat(clientFormat), "instructions": instructions, "tools": definitions,
+		"stream": map[string]any{"heartbeat": streamCfg.Heartbeat, "show_intermediate": streamCfg.ShowIntermediate, "activity": streamCfg.Activity}}
+	// Results of delegated work that finished since this conversation's last
+	// turn. A direct conversation's transcript is the client's, so the only
+	// place to put them is this request's prompt; the engine inserts them
+	// immediately before the person's new message, where they read as news
+	// that arrived while they were away rather than as part of their own words.
+	if conversationKey != "" {
+		pending, err := a.store.TakePendingFollowUps(bot.ID, conversationKey)
+		if err != nil {
+			return nil, err
+		}
+		if len(pending) > 0 {
+			notices := make([]map[string]string, 0, len(pending))
+			ids := make([]string, 0, len(pending))
+			for _, p := range pending {
+				notices = append(notices, map[string]string{"content": "[Delegated task result — inserted automatically, not written by the user]\n\n" + p.Text})
+				ids = append(ids, p.ID)
+			}
+			if err := a.store.MarkPendingFollowUpsDelivered(ids); err != nil {
+				return nil, err
+			}
+			decision["notices"] = notices
+		}
+	}
+	return decision, nil
 }
 
 func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.Service, error) {
@@ -181,6 +205,13 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 					reply(status, payload)
 					return
 				}
+				if bottools.SteerAck(payload) {
+					// The update reached a job that is already running. There is
+					// nothing to wait for here: the recipient's answer comes back
+					// through the follow-up path of the original send.
+					_ = json.NewEncoder(w).Encode(map[string]any{"version": contracts.IntegrationVersion, "payload": payload})
+					return
+				}
 				a.dispatch.Wake()
 				// Commit only after durable admission so the service header
 				// deadline stays separate from task time. No body heartbeat is
@@ -211,6 +242,9 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 					replyPayload := map[string]any{"error": map[string]any{"code": "delegation_uncertain", "message": "delegation outcome unavailable", "retryable": false}}
 					_ = json.NewEncoder(w).Encode(map[string]any{"version": contracts.IntegrationVersion, "payload": replyPayload})
 					return
+				}
+				if childSettled(payload) {
+					_ = a.store.MarkDelegationFollowUp(child.ID)
 				}
 				_ = json.NewEncoder(w).Encode(map[string]any{"version": contracts.IntegrationVersion, "payload": payload})
 				return

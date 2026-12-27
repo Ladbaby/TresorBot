@@ -429,6 +429,28 @@ func (h *Hub) Cancel(ctx context.Context, runnerID, assignmentID string, epoch i
 	return h.send(ctx, runnerID, c, m)
 }
 
+// Steer delivers a mid-run update to one live assignment. It is deliberately
+// not durable: a steer only means something while the session it addresses is
+// running, and a message replayed after a reconnect would either arrive at a
+// finished turn or at a fresh session that never asked for it. A caller that
+// cannot reach the runner gets ErrUnavailable and reports that to its sender.
+func (h *Hub) Steer(ctx context.Context, runnerID, assignmentID string, epoch int64, text string) error {
+	if strings.TrimSpace(text) == "" || len(text) > 8192 {
+		return errors.New("invalid steer text")
+	}
+	h.mu.RLock()
+	c := h.conns[runnerID]
+	h.mu.RUnlock()
+	if c == nil || !h.current(runnerID, c) {
+		return scheduler.ErrUnavailable
+	}
+	m := contracts.Control{RunnerRecord: contracts.RunnerRecord{Version: contracts.RunnerVersion, Type: "steer", ID: uuid.NewString(), RunnerID: runnerID, AssignmentID: assignmentID, Epoch: epoch}, Text: text}
+	if err := m.Validate(); err != nil {
+		return err
+	}
+	return h.send(ctx, runnerID, c, m)
+}
+
 // Invalidate removes a connection before projecting disconnect, so a replacement cannot reconcile stale state.
 func (h *Hub) Invalidate(id string) {
 	h.mu.Lock()

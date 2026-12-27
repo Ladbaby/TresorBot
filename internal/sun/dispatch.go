@@ -152,11 +152,9 @@ func (d *dispatchLoop) pass(ctx context.Context) {
 		if !b.Enabled || b.RunnerID == "" {
 			continue
 		}
-		if d.locally(b.ID) {
-			// Chat is Sun's to answer. Skipping the bot here is what stops a
-			// second, contradictory answer being produced on an Earth.
-			continue
-		}
+		// A locally-answered bot is not skipped: DispatchNext withholds only its
+		// chat turns (Sun's local chat worker claims those), while cron ticks,
+		// webhooks and delegated children still go to its Earth.
 		// A bot may run several tasks at once (the Worker runs hundreds), so keep
 		// claiming while it has room. ErrConflict is the stop condition: the bot is
 		// at its max_concurrency, so further passes cannot help.

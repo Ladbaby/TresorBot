@@ -111,7 +111,7 @@ func (h *Handler) DelegationDefinitions(botID string) ([]map[string]any, error) 
 	for _, c := range contacts {
 		targets = append(targets, c.Target)
 	}
-	definitions = append(definitions, map[string]any{"name": "TresorBotSendMessage", "description": "Send a message to a permitted bot. Set async when the work is long: the recipient then works on its own and its answer arrives later as a separate message in this conversation, so reply to the user straight away. Otherwise this waits a short time for the reply, and if the recipient is still working when that runs out the answer also arrives later: tell the user you will report back and do not repeat the request. Use TresorBotContactsList to discover recipients and TresorBotEarthList to choose where the recipient should run. Include only the context you intend to share; do not copy private history.", "parameters": map[string]any{"type": "object", "properties": map[string]any{"target_bot": map[string]any{"type": "string", "enum": targets}, "task": map[string]any{"type": "string", "maxLength": 32768}, "relevant_context": map[string]any{"type": "string", "maxLength": 32768}, "earth": map[string]any{"type": "string", "maxLength": 256, "description": "Optional Earth id or name to run the recipient on. Omit to use the bot's default."}, "async": map[string]any{"type": "boolean", "description": "Set true when the work will take a long time. The recipient keeps working on its own and its answer arrives later as a separate message in this conversation, so you can reply to the user immediately instead of waiting."}}, "required": []string{"target_bot", "task", "relevant_context"}, "additionalProperties": false}, "operation": "execute-tool", "label": "TresorBotSendMessage"})
+	definitions = append(definitions, map[string]any{"name": "TresorBotSendMessage", "description": "Send a message to a permitted bot. Set async when the work is long: the recipient then works on its own and its answer arrives later as a separate message in this conversation, so reply to the user straight away. Otherwise this waits a short time for the reply, and if the recipient is still working when that runs out the answer also arrives later: tell the user you will report back and do not repeat the request. While a recipient you sent work to is still running, call this again with that job's child_task_id (synchronous only, no async) to add information to the same running job instead of starting a new one: the recipient reads it while it works, and its final answer still comes back the normal way. Use TresorBotContactsList to discover recipients and TresorBotEarthList to choose where the recipient should run. Include only the context you intend to share; do not copy private history.", "parameters": map[string]any{"type": "object", "properties": map[string]any{"target_bot": map[string]any{"type": "string", "enum": targets}, "task": map[string]any{"type": "string", "maxLength": 32768}, "relevant_context": map[string]any{"type": "string", "maxLength": 32768}, "earth": map[string]any{"type": "string", "maxLength": 256, "description": "Optional Earth id or name to run the recipient on. Omit to use the bot's default."}, "async": map[string]any{"type": "boolean", "description": "Set true when the work will take a long time. The recipient keeps working on its own and its answer arrives later as a separate message in this conversation, so you can reply to the user immediately instead of waiting."}, "child_task_id": map[string]any{"type": "string", "maxLength": 64, "description": "Optional. The child_task_id an earlier accepted TresorBotSendMessage returned: the text you send is given to that same running job as an update instead of starting a new one. Not allowed together with async."}}, "required": []string{"target_bot", "task", "relevant_context"}, "additionalProperties": false}, "operation": "execute-tool", "label": "TresorBotSendMessage"})
 	return definitions, nil
 }
 
@@ -173,9 +173,12 @@ func (h *Handler) PrepareDelegation(ctx context.Context, scope Scope, r Request)
 		Context string `json:"relevant_context"`
 		Earth   string `json:"earth"`
 		Async   bool   `json:"async"`
+		// ChildTaskID turns this call into an update for work already sent: the
+		// recipient reads the text while that job runs.
+		ChildTaskID string `json:"child_task_id"`
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(r.Arguments, &fields) != nil || (len(fields) != 3 && len(fields) != 4 && len(fields) != 5) {
+	if json.Unmarshal(r.Arguments, &fields) != nil || len(fields) < 3 || len(fields) > 6 {
 		return store.Task{}, domain("invalid_arguments"), 400, nil
 	}
 	for _, name := range []string{"target_bot", "task", "relevant_context"} {
@@ -185,7 +188,11 @@ func (h *Handler) PrepareDelegation(ctx context.Context, scope Scope, r Request)
 			return store.Task{}, domain("invalid_arguments"), 400, nil
 		}
 	}
-	if raw, ok := fields["earth"]; ok {
+	for _, name := range []string{"earth", "child_task_id"} {
+		raw, ok := fields[name]
+		if !ok {
+			continue
+		}
 		var v string
 		if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &v) != nil {
 			return store.Task{}, domain("invalid_arguments"), 400, nil
@@ -194,7 +201,7 @@ func (h *Handler) PrepareDelegation(ctx context.Context, scope Scope, r Request)
 	d := json.NewDecoder(bytes.NewReader(r.Arguments))
 	d.DisallowUnknownFields()
 	var extra any
-	if d.Decode(&args) != nil || d.Decode(&extra) != io.EOF || strings.TrimSpace(args.Task) == "" || len(args.Task) > 32768 || len(args.Context) > 32768 || len(args.Earth) > 256 || !validOperationID(r.OperationID) {
+	if d.Decode(&args) != nil || d.Decode(&extra) != io.EOF || strings.TrimSpace(args.Task) == "" || len(args.Task) > 32768 || len(args.Context) > 32768 || len(args.Earth) > 256 || len(args.ChildTaskID) > 64 || !validOperationID(r.OperationID) {
 		return store.Task{}, domain("invalid_arguments"), 400, nil
 	}
 	// A bot may never message itself.
@@ -204,6 +211,22 @@ func (h *Handler) PrepareDelegation(ctx context.Context, scope Scope, r Request)
 	// A Worker has no memory and cannot delegate, so it cannot send messages.
 	if sender, err := h.s.GetBot(scope.BotID); err == nil && sender.IsWorker() {
 		return store.Task{}, domain("delegation_denied"), 403, nil
+	}
+	if args.ChildTaskID != "" {
+		// Steering an existing job is synchronous by definition: the caller either
+		// sees that job finish inside this call or waits for the answer later, and
+		// "async while steering" would have no meaning. Refusing the combination
+		// keeps the model from silently getting one of the two behaviours.
+		if args.Async {
+			return store.Task{}, domain("invalid_arguments"), 400, nil
+		}
+		// The parent scope is resolved the same way as admission, so the steering
+		// call is authorized against the same identity as the original send.
+		if _, err := h.validateScope(scope); err != nil {
+			return store.Task{}, domain("execution_unauthorized"), 403, nil
+		}
+		child, payload, status := h.steerDelegation(ctx, scope, args.Target, args.ChildTaskID, args.Task, args.Context)
+		return child, payload, status, nil
 	}
 	targetRunner := ""
 	if args.Earth != "" {
@@ -248,12 +271,161 @@ func AcceptedPayload(child store.Task) map[string]any {
 		"note":          "The recipient is working on this. Its answer will arrive as a separate message in this conversation.",
 	}
 }
+
+// SteerFunc delivers a steer message to the live execution of a delegated
+// child. Nil means steering is not available in this process (for example a Sun
+// without a runner transport); the tool then reports a clear refusal.
+type SteerFunc func(ctx context.Context, child store.Task, text string) error
+
+// WithSteer attaches the live-delivery hook a steer uses.
+func (h *Handler) WithSteer(steer SteerFunc) *Handler {
+	h.steer = steer
+	return h
+}
+
+// steerDelegation routes a SendMessage call that names an existing child as an
+// update for that job rather than a new delegation.
+//
+// Ownership is enforced through the parent row, not the current execution: a
+// direct-chat parent is synthesized per execution, so the sender's second turn
+// gets a fresh parent while the job it wants to steer still hangs off the first.
+// What must match is the bot and the conversation, which is the scope the
+// recipient's permission was granted for.
+func (h *Handler) steerDelegation(ctx context.Context, scope Scope, target, childID, task, relevant string) (store.Task, any, int) {
+	child, parent, status := h.resolveSteerable(scope, target, childID)
+	if status != 200 {
+		return store.Task{}, domain(steerCode(status)), status
+	}
+	text := strings.TrimSpace(task)
+	if strings.TrimSpace(relevant) != "" {
+		text += "\n\nRelevant context:\n" + strings.TrimSpace(relevant)
+	}
+	if text == "" {
+		return store.Task{}, domain("invalid_arguments"), 400
+	}
+	if h.steer == nil {
+		return store.Task{}, domain("steering_unavailable"), 503
+	}
+	senderName := "the bot that sent you this task"
+	if sender, err := h.s.GetBot(parent.BotID); err == nil && strings.TrimSpace(sender.Name) != "" {
+		senderName = sender.Name
+	}
+	// The recipient is mid-turn. Wording it as an update rather than a second
+	// request is what keeps it folding the information into the work it is
+	// already doing instead of starting over.
+	message := "Update from " + senderName + " while you work (not a new task — fold this into what you are already doing; do not start over):\n\n" + text
+	if err := h.steer(ctx, child, message); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// The execution ended between the check and delivery. The caller's
+			// original send still answers later through the follow-up path.
+			return store.Task{}, domain("child_not_running"), 409
+		}
+		return store.Task{}, domain("steering_unavailable"), 503
+	}
+	return child, map[string]any{
+		"child_task_id": child.ID,
+		"status":        "steered",
+		"note":          "The update was given to the recipient while it works. Its answer will still arrive as a separate message in this conversation.",
+	}, 200
+}
+
+// SteerAck reports whether a SendMessage result is the acknowledgement of a
+// steer: the update reached a running recipient. Such a call must return at
+// once rather than wait for the recipient, whose answer arrives on its own
+// through the same follow-up path as the original send.
+func SteerAck(payload any) bool {
+	m, ok := payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	status, _ := m["status"].(string)
+	return status == "steered"
+}
+
+// steerCode maps a resolveSteerable refusal status onto a stable tool error code.
+func steerCode(status int) string {
+	if status == 409 {
+		return "child_not_running"
+	}
+	return "delegation_denied"
+}
+
+// resolveSteerable loads the child a steer names and checks every condition
+// that must hold before it is worth delivering anything.
+func (h *Handler) resolveSteerable(scope Scope, target, childID string) (store.Task, store.Task, int) {
+	if target == "" || childID == "" {
+		return store.Task{}, store.Task{}, 400
+	}
+	info, err := h.s.RunningDelegatedChild(childID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return store.Task{}, store.Task{}, 403
+		}
+		return store.Task{}, store.Task{}, 503
+	}
+	child, parent := info.Child, info.Parent
+	// A bot may steer only a job it asked for, in the conversation that asked
+	// for it. Comparing the conversation key is what stops a second chat of the
+	// same bot from steering work a different chat started, which the sender
+	// would otherwise be able to do on the strength of the bot alone.
+	if parent.BotID != scope.BotID {
+		return store.Task{}, store.Task{}, 403
+	}
+	if key := store.ConversationKeyForTask(parent); scope.ConversationKey != "" && key != "" && key != scope.ConversationKey {
+		return store.Task{}, store.Task{}, 403
+	}
+	if target != child.BotID {
+		return store.Task{}, store.Task{}, 403
+	}
+	// The contact grant must still hold: steering is a second message to the
+	// same recipient, and a revoked contact must not keep sending it.
+	contacts, err := h.s.ListContacts(parent.BotID)
+	if err == nil {
+		allowed := false
+		for _, c := range contacts {
+			if c.Target == child.BotID {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return store.Task{}, store.Task{}, 403
+		}
+	}
+	// Only a job that is actually running has a session to steer. A queued child
+	// has not opened one yet, and a terminal child is already finished.
+	if child.State != "running" || child.AssignmentID == "" || info.Runner == "" {
+		return store.Task{}, store.Task{}, 409
+	}
+	// The adapter must say it supports mid-run input; a refusal here is clearer
+	// than a message that arrives nowhere.
+	caps, err := h.s.RunnerAdapterCapabilities(info.Runner, info.Adapter)
+	if err == nil {
+		steerable := false
+		for _, c := range caps {
+			if c == "steer" {
+				steerable = true
+				break
+			}
+		}
+		// A runner that has never reported capabilities is treated as unknown
+		// only when it reported nothing at all; when it reported the adapter,
+		// the absence of the label is a refusal.
+		if !steerable && len(caps) > 0 {
+			return store.Task{}, store.Task{}, 403
+		}
+	}
+	return child, parent, 200
+}
+
 func (h *Handler) validateScope(scope Scope) (store.GatewayRegistration, error) {
 	if scope.DirectChat {
 		// Direct chat is authorized by alias with no execution authority and no
 		// durable parent task. Synthesize a lightweight parent so delegation can
-		// attach a child via AdmitChild.
-		t, err := h.s.EnsureDirectParent(scope.BotID, scope.ExecutionID)
+		// attach a child via AdmitChild. The parent also carries the conversation
+		// this execution belongs to, so a settled child's answer can find its way
+		// back to the right chat later.
+		t, err := h.s.EnsureDirectParent(scope.BotID, scope.ExecutionID, scope.ConversationKey)
 		if err != nil {
 			return store.GatewayRegistration{}, err
 		}
@@ -323,16 +495,12 @@ func (h *Handler) awaitChild(ctx context.Context, scope Scope, id string, wait t
 		deadline = timer.C
 	}
 	for {
-		g, err := h.validateScope(scope)
-		if err != nil {
-			return nil, errors.New("delegation execution no longer authorized")
-		}
-		child, err := h.s.GetTask(id)
+		// Re-check authorization on every pass, exactly as before: a turn
+		// cancelled mid-wait must stop observing, and ownership can only be
+		// revoked while the wait is in flight.
+		child, err := h.ownedChild(scope, id)
 		if err != nil {
 			return nil, err
-		}
-		if child.ParentID != g.TaskID {
-			return nil, errors.New("child does not belong to execution")
 		}
 		switch child.State {
 		case "completed":
@@ -354,6 +522,31 @@ func (h *Handler) awaitChild(ctx context.Context, scope Scope, id string, wait t
 		case <-ticker.C:
 		}
 	}
+}
+
+// ownedChild resolves a child the scope may observe and reports the same
+// authorization error callers already handle.
+//
+// Authorization is by bot and conversation, not by the current parent task row:
+// a direct-chat parent is synthesized per execution, while the child a second
+// turn waits on (or steers) hangs off the previous turn's parent. Comparing the
+// parent task instead would make "wait for the job I just started" fail on the
+// very next turn.
+func (h *Handler) ownedChild(scope Scope, id string) (store.Task, error) {
+	if _, err := h.validateScope(scope); err != nil {
+		return store.Task{}, errors.New("delegation execution no longer authorized")
+	}
+	info, err := h.s.RunningDelegatedChild(id)
+	if err != nil {
+		return store.Task{}, err
+	}
+	if info.Parent.BotID != scope.BotID {
+		return store.Task{}, errors.New("child does not belong to execution")
+	}
+	if key := store.ConversationKeyForTask(info.Parent); scope.ConversationKey != "" && key != "" && key != scope.ConversationKey {
+		return store.Task{}, errors.New("child does not belong to execution")
+	}
+	return info.Child, nil
 }
 
 func (h *Handler) ListContactsTool(ctx context.Context, scope Scope, r Request) (any, int, error) {

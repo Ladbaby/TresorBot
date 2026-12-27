@@ -38,7 +38,10 @@ type Handler struct {
 	// environment subsystem is configured, which is the default, so every
 	// environment tool reports that rather than panicking.
 	bridge ToolBridge
-	mu     sync.Mutex
+	// steer delivers a mid-run update to a delegated child's live execution.
+	// Nil means this process has nowhere to deliver it; the tool says so.
+	steer SteerFunc
+	mu    sync.Mutex
 }
 
 func New(s *store.Store, m *memory.Store) *Handler { return &Handler{s: s, m: m} }

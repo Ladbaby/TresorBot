@@ -46,6 +46,16 @@ type worker struct {
 	cancel context.CancelFunc
 	bot    string
 	live   bool
+	// steer delivers a mid-run update to this assignment's agent session.
+	steer func(string) error
+}
+
+// steeringExecutor is the optional capability a live executor offers for
+// mid-run input. An executor that does not implement it simply receives no
+// steers; the interface is optional so test doubles and older executors keep
+// compiling unchanged.
+type steeringExecutor interface {
+	Steer(ctx context.Context, assignmentID, text string) error
 }
 type Client struct {
 	o       Options
@@ -338,6 +348,29 @@ func (c *Client) session(ctx context.Context) error {
 						w.cancel()
 					}
 					c.mu.Unlock()
+				case "steer":
+					if !ready {
+						return errors.New("steer before readiness")
+					}
+					// A steer is best-effort mid-run input: the assignment may have
+					// finished just before the frame arrived, in which case there is
+					// no session left to give it to and its answer is already on its
+					// way to the sender through the normal result path. Dropping it
+					// here is therefore correct, not an error that should drop the
+					// connection.
+					c.mu.Lock()
+					w := c.workers[m.AssignmentID]
+					c.mu.Unlock()
+					if w == nil {
+						break
+					}
+					if w.steer == nil {
+						c.logf("assignment %s cannot be steered by this executor", m.AssignmentID)
+						break
+					}
+					if serr := w.steer(m.Text); serr != nil {
+						c.logf("steer for assignment %s was not delivered: %v", m.AssignmentID, serr)
+					}
 				default:
 					return errors.New("unexpected control record")
 				}
@@ -408,6 +441,15 @@ func (c *Client) launch(ctx context.Context, a contracts.Assign) error {
 	executor := c.o.Executor
 	if pin, ok := executor.(interface{ SnapshotExecutor() Executor }); ok {
 		executor = pin.SnapshotExecutor()
+	}
+	// A steer reaches the session through the executor that runs it, looked up
+	// at call time so a snapshot executor is used rather than the pre-snapshot
+	// one. Absent support means the adapter cannot take mid-run input.
+	if steering, ok := executor.(steeringExecutor); ok {
+		assignmentID := a.AssignmentID
+		c.mu.Lock()
+		w.steer = func(text string) error { return steering.Steer(workerCtx, assignmentID, text) }
+		c.mu.Unlock()
 	}
 	go func() {
 		defer c.wg.Done()

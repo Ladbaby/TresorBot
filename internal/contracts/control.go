@@ -9,6 +9,12 @@ import (
 // MaxRunnerRecordBytes bounds both control frames and durable outbox records.
 const MaxRunnerRecordBytes = 2 << 20
 
+// maxSteerTextBytes bounds the mid-run update a steer carries. A steer is a
+// short instruction from one bot to another, not a document; it travels live
+// inside one control frame and is never stored, so an unbounded value would let
+// one tool call put megabytes on the WebSocket.
+const maxSteerTextBytes = 8192
+
 // AssignmentEvidence is journal evidence, not a request to restart execution.
 type AssignmentEvidence struct {
 	AssignmentID string `json:"assignment_id"`
@@ -34,6 +40,10 @@ type Control struct {
 	// is what lets delegated work still find a machine after bots stopped
 	// defaulting to an agent of their own.
 	DefaultAdapter string `json:"default_adapter,omitempty"`
+	// Text carries a mid-run update for one live assignment (type "steer").
+	// It is never persisted: unlike a cancellation, a steer has no meaning once
+	// the session it was meant for has ended.
+	Text string `json:"text,omitempty"`
 }
 
 // RunnerAdapter is one adapter as advertised by a runner at hello.
@@ -42,6 +52,10 @@ type RunnerAdapter struct {
 	Version     string `json:"version,omitempty"`
 	DisplayName string `json:"display_name,omitempty"`
 	Healthy     bool   `json:"healthy"`
+	// Capabilities are the adapter's own labels (streaming, host_tools, steer,
+	// ...). Sun reads them to refuse a request an adapter cannot serve instead
+	// of delivering a message that would arrive nowhere.
+	Capabilities []string `json:"capabilities,omitempty"`
 }
 
 func (c Control) Validate() error {
@@ -50,7 +64,7 @@ func (c Control) Validate() error {
 	}
 	switch c.Type {
 	case "hello":
-		if c.AssignmentID != "" || c.Epoch != 0 || len(c.Assignments) != 0 || c.Sequence != 0 || c.EventID != "" || len(c.DefaultWorkspace) > 4096 || len(c.Platform) > 256 || strings.ContainsRune(c.DefaultWorkspace, 0) || strings.ContainsRune(c.Platform, 0) {
+		if c.AssignmentID != "" || c.Epoch != 0 || len(c.Assignments) != 0 || c.Sequence != 0 || c.EventID != "" || len(c.DefaultWorkspace) > 4096 || len(c.Platform) > 256 || c.Text != "" || strings.ContainsRune(c.DefaultWorkspace, 0) || strings.ContainsRune(c.Platform, 0) {
 			return errors.New("invalid hello metadata")
 		}
 		if len(c.Adapters) > 64 {
@@ -58,8 +72,13 @@ func (c Control) Validate() error {
 		}
 		seen := map[string]bool{}
 		for _, a := range c.Adapters {
-			if !validAdapterName(a.Name) || seen[a.Name] || len(a.Version) > 64 || len(a.DisplayName) > 128 {
+			if !validAdapterName(a.Name) || seen[a.Name] || len(a.Version) > 64 || len(a.DisplayName) > 128 || len(a.Capabilities) > 32 {
 				return errors.New("invalid adapter advertisement")
+			}
+			for _, cap := range a.Capabilities {
+				if !validAdapterName(cap) {
+					return errors.New("invalid adapter capability")
+				}
 			}
 			seen[a.Name] = true
 		}
@@ -69,11 +88,11 @@ func (c Control) Validate() error {
 			return errors.New("default adapter is not one this Earth offers")
 		}
 	case "heartbeat", "ready":
-		if c.AssignmentID != "" || c.Epoch != 0 || len(c.Assignments) != 0 || c.Sequence != 0 || c.EventID != "" || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 || c.DefaultAdapter != "" {
+		if c.AssignmentID != "" || c.Epoch != 0 || len(c.Assignments) != 0 || c.Sequence != 0 || c.EventID != "" || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 || c.DefaultAdapter != "" || c.Text != "" {
 			return errors.New("invalid connection record")
 		}
 	case "reconcile":
-		if c.AssignmentID != "" || c.Epoch != 0 || c.Sequence != 0 || c.EventID != "" || len(c.Assignments) > 10000 || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 || c.DefaultAdapter != "" {
+		if c.AssignmentID != "" || c.Epoch != 0 || c.Sequence != 0 || c.EventID != "" || len(c.Assignments) > 10000 || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 || c.DefaultAdapter != "" || c.Text != "" {
 			return errors.New("invalid reconciliation")
 		}
 		seen := map[string]bool{}
@@ -88,7 +107,20 @@ func (c Control) Validate() error {
 				return errors.New("invalid journal state")
 			}
 		}
+	case "steer":
+		// A steer addresses one live execution and carries a bounded text. It has
+		// no sequence, report id or acknowledgement of its own: delivery is the
+		// frame reaching the Earth that owns the session.
+		if c.AssignmentID == "" || c.Epoch <= 0 || len(c.Assignments) != 0 || c.Sequence != 0 || c.EventID != "" || c.DefaultWorkspace != "" || c.Platform != "" || len(c.Adapters) != 0 || c.DefaultAdapter != "" {
+			return errors.New("invalid steer record")
+		}
+		if len(strings.TrimSpace(c.Text)) == 0 || len(c.Text) > maxSteerTextBytes || strings.ContainsRune(c.Text, 0) {
+			return errors.New("invalid steer text")
+		}
 	case "cancel", "event_ack", "terminal_ack", "retire":
+		if c.Text != "" {
+			return errors.New("unexpected steer text")
+		}
 		if c.Type == "retire" {
 			if c.AssignmentID == "" || c.Sequence != 0 || c.EventID != "" || len(c.Assignments) != 0 || c.DefaultWorkspace != "" || c.Platform != "" || c.DefaultAdapter != "" {
 				return errors.New("invalid retirement record")

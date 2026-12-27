@@ -137,7 +137,10 @@ func Open(c config.Config) (*Application, error) {
 	if service != nil {
 		app.bridgeService.Store(service)
 	}
-	app.hub = runnertransport.New(runnertransport.Options{Store: s, Reconciler: reconcileStore{s}, Changed: func() { app.dispatch.Wake() }, Disconnected: func(id string) { app.dispatch.Wake() }, Instructions: app.earthInstructions})
+	// A settled task can be a delegated child whose answer the follow-up pump
+	// owes a conversation, so the same nudge wakes both workers. app.followups
+	// is read at call time because the pump is built after the hub.
+	app.hub = runnertransport.New(runnertransport.Options{Store: s, Reconciler: reconcileStore{s}, Changed: func() { app.dispatch.Wake(); app.followups.Wake() }, Disconnected: func(id string) { app.dispatch.Wake() }, Instructions: app.earthInstructions})
 	app.dispatch = newDispatchLoop(s, app.hub, func(ctx context.Context, a store.Assignment) error {
 		return app.hub.Cancel(ctx, a.RunnerID, a.ID, a.Epoch)
 	}, func(ctx context.Context) error {
@@ -183,9 +186,14 @@ func Open(c config.Config) (*Application, error) {
 	}
 	// A delegated answer that outlives the turn that asked for it is handed back
 	// to the conversation here. Without it a long task finishes and nobody is told.
+	// The pump runs even with no environments configured: a direct conversation
+	// still needs its results queued for the next request, and that path uses no
+	// environment at all.
+	var intake *environments.Intake
 	if app.environments != nil {
-		app.followups = newFollowUpPump(s, app.environments.Intake, log.Printf)
+		intake = app.environments.Intake
 	}
+	app.followups = newFollowUpPump(s, intake, log.Printf)
 	// Rebuilt now that environments may exist: this is the handler every path
 	// shares, and it must carry the tool bridge or the meta-tools would claim no
 	// environments are enabled.

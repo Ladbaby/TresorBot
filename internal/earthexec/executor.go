@@ -58,6 +58,18 @@ func newExecutor(c Config, run adapterRunner) *Executor {
 	return &Executor{config: c, run: run}
 }
 
+// Steer delivers a mid-run update to one running assignment.
+//
+// Earth's client calls this when Sun sends a steer frame. The live session is
+// owned by the shared pool for the whole Earth process, so the lookup is by
+// assignment id rather than through this executor's per-turn state.
+func (e *Executor) Steer(ctx context.Context, assignmentID, text string) error {
+	if e == nil || e.config.Adapters == nil {
+		return errors.New("agent adapters are not configured")
+	}
+	return e.config.Adapters.Steer(ctx, assignmentID, text)
+}
+
 func (e *Executor) Execute(ctx context.Context, a contracts.Assign, started func(pid int, session string) error, progress func(agent.Progress)) (agent.Result, error) {
 	var result agent.Result
 	if e == nil {

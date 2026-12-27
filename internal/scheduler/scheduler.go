@@ -18,8 +18,10 @@ type Transport interface {
 type Scheduler struct {
 	Store     *store.Store
 	Transport Transport
-	// LocalBots are bots whose chat is answered by Sun itself. Their queued turns
-	// must not be claimed by a runner, or the same message gets two answers.
+	// LocalBots are bots whose chat turns are answered by Sun itself. Their queued
+	// chat turns must not be claimed by a runner, or the same message gets two
+	// answers. Non-chat work for the same bot (a cron tick, a webhook) still runs
+	// on an Earth and is not withheld.
 	LocalBots []string
 }
 
@@ -30,7 +32,15 @@ func (s Scheduler) DispatchNext(ctx context.Context, botID, runnerID string) (st
 	if s.Transport == nil || !s.Transport.Available(runnerID) {
 		return store.Assignment{}, ErrUnavailable
 	}
-	assignment, err := s.Store.ClaimNext(botID, runnerID)
+	// A locally-answered bot still has Earth work: cron ticks, webhooks, delegated
+	// children. Only its chat turns belong to Sun's local chat worker.
+	var assignment store.Assignment
+	var err error
+	if containsString(s.LocalBots, botID) {
+		assignment, err = s.Store.ClaimNextNonChat(botID, runnerID)
+	} else {
+		assignment, err = s.Store.ClaimNext(botID, runnerID)
+	}
 	if err != nil {
 		return assignment, err
 	}
@@ -39,6 +49,15 @@ func (s Scheduler) DispatchNext(ctx context.Context, botID, runnerID string) (st
 		return assignment, errors.Join(err, s.Store.SetTaskState(assignment.TaskID, "dispatching", "needs_attention"))
 	}
 	return assignment, nil
+}
+
+func containsString(list []string, want string) bool {
+	for _, v := range list {
+		if v == want {
+			return true
+		}
+	}
+	return false
 }
 
 // DispatchNextForRunner claims and dispatches the next task eligible for a

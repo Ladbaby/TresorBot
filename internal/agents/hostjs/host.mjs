@@ -160,6 +160,20 @@ class AgentHost {
           });
         return;
       }
+      case "session/steer": {
+        const session = this.pool.get(params?.session_id);
+        // An adapter that does not implement steer refuses explicitly rather
+        // than accepting an update that would go nowhere.
+        if (typeof session.steer !== "function") {
+          this.writer.fail(id, -32602, "adapter cannot steer a running turn", "unsupported");
+          return;
+        }
+        const accepted = await session.steer(params?.text ?? "");
+        // A turn that already finished refuses: that is "too late", not a
+        // failure of the run, so it answers accepted:false instead of an error.
+        this.writer.result(id, { accepted: accepted !== false });
+        return;
+      }
       case "session/cancel": {
         const session = this.pool.get(params?.session_id);
         if (session.settled) {

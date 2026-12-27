@@ -114,6 +114,12 @@ func (a *Application) nativeTools() http.Handler {
 				reply(status, payload)
 				return
 			}
+			if bottools.SteerAck(payload) {
+				// An update to a job already running: answer at once, its result
+				// still comes back through the original send's follow-up.
+				reply(200, payload)
+				return
+			}
 			a.dispatch.Wake()
 			// An async delegation is answered at once. The child is not gated on this
 			// turn, so it runs whether or not the sender is still here, and its result
@@ -137,6 +143,11 @@ func (a *Application) nativeTools() http.Handler {
 			if err != nil {
 				fail(503, "delegation_uncertain")
 				return
+			}
+			// The sender has the answer in this response, so the follow-up pump
+			// must not hand the same answer back again as a later turn.
+			if childSettled(payload) {
+				_ = a.store.MarkDelegationFollowUp(child.ID)
 			}
 			reply(200, payload)
 			return

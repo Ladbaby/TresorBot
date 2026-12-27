@@ -115,7 +115,8 @@ func (s *Store) RunnerAdapters(id string) ([]string, error) {
 		return nil, nil
 	}
 	var out []struct {
-		Name string `json:"name"`
+		Name         string   `json:"name"`
+		Capabilities []string `json:"capabilities,omitempty"`
 	}
 	if err := json.Unmarshal([]byte(raw), &out); err != nil {
 		return nil, nil
@@ -125,6 +126,39 @@ func (s *Store) RunnerAdapters(id string) ([]string, error) {
 		names = append(names, a.Name)
 	}
 	return names, nil
+}
+
+// RunnerAdapterCapabilities returns the capabilities one adapter reported for a
+// runner, or nil when the runner never advertised it or the adapter has none.
+//
+// Unlike RunnerAdapters, an empty result here is a definite "cannot": a caller
+// asking whether an adapter supports a feature treats the absence of the label
+// as a refusal, which is why an unknown runner is reported as not found rather
+// than as an empty slice.
+func (s *Store) RunnerAdapterCapabilities(id, adapter string) ([]string, error) {
+	var raw string
+	if err := s.db.QueryRow(`SELECT COALESCE(adapters,'') FROM runners WHERE id=?`, id).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if raw == "" || adapter == "" {
+		return nil, nil
+	}
+	var out []struct {
+		Name         string   `json:"name"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, nil
+	}
+	for _, a := range out {
+		if a.Name == adapter {
+			return a.Capabilities, nil
+		}
+	}
+	return nil, nil
 }
 
 func (s *Store) RevokeRunner(id string) error {

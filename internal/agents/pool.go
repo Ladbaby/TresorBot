@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"sync"
 	"time"
 
@@ -59,8 +60,21 @@ type Pool struct {
 	mu       sync.Mutex
 	settles  map[string]chan SettledParams
 	progress map[string]func(agent.Progress)
-	serial   uint64
+	// live keys a running assignment to the host session serving it, so a steer
+	// can reach that session while Execute is still blocked on its settle.
+	live   map[string]liveSession
+	serial uint64
 }
+
+// liveSession is one running turn's address for mid-run input.
+type liveSession struct {
+	host      *Host
+	sessionID string
+}
+
+// ErrNoLiveSession reports that no running turn exists for an assignment, which
+// is what a steer sees when the turn finished first.
+var ErrNoLiveSession = errors.New("no live agent session for assignment")
 
 // NewPool builds the shards. Hosts start lazily on first use, so an idle Earth
 // costs nothing.
@@ -82,6 +96,7 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 		cfg:      cfg,
 		settles:  map[string]chan SettledParams{},
 		progress: map[string]func(agent.Progress){},
+		live:     map[string]liveSession{},
 	}
 	for i := 0; i < cfg.Hosts; i++ {
 		host, err := NewHost(HostConfig{
@@ -237,6 +252,23 @@ func (p *Pool) Execute(ctx context.Context, req ExecuteRequest, progress func(ag
 	}
 	result.SessionRef = opened.SessionRef
 	result.Evidence = append(result.Evidence, opened.Diagnostics...)
+	// Register the live session before the prompt runs, so a steer that arrives
+	// while the turn is executing reaches it. Deregistered on every exit, which
+	// is what turns a late steer into a clean "no live session" answer.
+	if req.AssignmentID != "" {
+		p.mu.Lock()
+		p.live[req.AssignmentID] = liveSession{host: target, sessionID: sessionID}
+		p.mu.Unlock()
+	}
+	defer func() {
+		if req.AssignmentID != "" {
+			p.mu.Lock()
+			if cur, ok := p.live[req.AssignmentID]; ok && cur.sessionID == sessionID {
+				delete(p.live, req.AssignmentID)
+			}
+			p.mu.Unlock()
+		}
+	}()
 
 	// Announce the session before prompting, so a crash between open and prompt
 	// is still attributable to this assignment.
@@ -269,6 +301,28 @@ func (p *Pool) Execute(ctx context.Context, req ExecuteRequest, progress func(ag
 		target.Close(context.Background(), sessionID)
 		return settledToResult(settled, result), nil
 	}
+}
+
+// Steer delivers an update to a running assignment's session, if there is one.
+//
+// It never waits for the turn: the update is queued inside the agent, the turn
+// keeps running and settles once, exactly as it would without the steer. An
+// assignment with no live session returns ErrNoLiveSession, which the caller
+// reports as "too late" instead of failing the run.
+func (p *Pool) Steer(ctx context.Context, assignmentID, text string) error {
+	if assignmentID == "" {
+		return ErrNoLiveSession
+	}
+	if strings.TrimSpace(text) == "" {
+		return errors.New("steer text is required")
+	}
+	p.mu.Lock()
+	live, ok := p.live[assignmentID]
+	p.mu.Unlock()
+	if !ok || live.host == nil || live.sessionID == "" {
+		return ErrNoLiveSession
+	}
+	return live.host.Steer(ctx, live.sessionID, text)
 }
 
 // cancelledResult reports a cancellation only when descendant termination is
