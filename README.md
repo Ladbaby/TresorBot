@@ -198,7 +198,7 @@ and add a rule to Tresor's `rules` list, replacing both token placeholders with 
 
 A hand-edited rule needs a Tresor restart.
 
-In your chat client, select `bot/personal` through Tresor. Text messages and supplied chat history are supported; client-provided tools, images and extra request options are not currently supported. Replies arrive when the bot finishes, rather than token by token.
+In your chat client, select `bot/personal` through Tresor. Text, images and supplied chat history are supported; client-provided tools and extra request options are not currently supported. 
 
 ## Use your bots
 
