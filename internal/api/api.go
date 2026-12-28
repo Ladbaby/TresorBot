@@ -83,6 +83,47 @@ func (a *API) loopback() bool {
 	ip := net.ParseIP(host)
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
 }
+
+// proxied reports whether the request carries any forwarding header.
+//
+// A loopback listener is not proof the caller is local: the usual deployment is
+// nginx on the same host proxying to a loopback-bound Sun, so every request on
+// that path is loopback at the socket and internet-originated in reality. Any
+// forwarding header means a proxy is in front of us, and the password-free
+// loopback shortcut must not apply. A client sending these headers directly to
+// a loopback Sun only makes itself require the password, which is fail-closed.
+func proxied(r *http.Request) bool {
+	for _, h := range []string{"X-Forwarded-For", "X-Forwarded-Proto", "X-Forwarded-Host", "X-Real-IP", "Forwarded"} {
+		if r.Header.Get(h) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// trustedDirect reports whether a request may use password-free owner access.
+//
+// Password-free access is only for a direct loopback caller: the owner on the
+// same machine with no proxy in between.
+func (a *API) trustedDirect(r *http.Request) bool {
+	return a.loopback() && !proxied(r)
+}
+
+// secureRequest reports whether the client reached us over HTTPS, directly or
+// through a TLS-terminating proxy. Behind nginx r.TLS is nil on the upstream
+// connection, so the Secure cookie flag must also honour X-Forwarded-Proto or
+// the session cookie would be issued without it. Trusting that header here is
+// safe: it only ever adds the Secure flag, never removes protection.
+func secureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if v := r.Header.Get("X-Forwarded-Proto"); v != "" {
+		first := strings.TrimSpace(strings.Split(v, ",")[0])
+		return strings.EqualFold(first, "https")
+	}
+	return false
+}
 func (a *API) route(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/health" {
 		if r.Method != "GET" {
@@ -105,12 +146,12 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		if csrf == "" {
 			csrf = token()
 		}
-		http.SetCookie(w, &http.Cookie{Name: "owner_csrf", Value: csrf, Path: "/", SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil})
+		http.SetCookie(w, &http.Cookie{Name: "owner_csrf", Value: csrf, Path: "/", SameSite: http.SameSiteStrictMode, Secure: secureRequest(r)})
 		authenticated := a.auth(r)
 		if authenticated {
 			a.renewSession(w, r)
 		}
-		jsonOut(w, 200, map[string]any{"authenticated": authenticated, "password_required": a.o.AdminPassword != "" || !a.loopback(), "csrf_token": csrf})
+		jsonOut(w, 200, map[string]any{"authenticated": authenticated, "password_required": a.o.AdminPassword != "" || !a.trustedDirect(r), "csrf_token": csrf})
 		return
 	}
 	if r.URL.Path == "/api/auth/login" && r.Method == "POST" {
@@ -124,7 +165,7 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 401, "invalid credentials")
 			return
 		}
-		if a.o.AdminPassword == "" && !a.loopback() {
+		if a.o.AdminPassword == "" && !a.trustedDirect(r) {
 			writeErr(w, 403, "password required")
 			return
 		}
@@ -134,7 +175,7 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 503, "authentication unavailable")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "owner_session", Value: id, Path: "/", HttpOnly: true, MaxAge: int(ownerauth.SessionLifetime.Seconds()), Expires: time.Now().Add(ownerauth.SessionLifetime), SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil})
+		http.SetCookie(w, &http.Cookie{Name: "owner_session", Value: id, Path: "/", HttpOnly: true, MaxAge: int(ownerauth.SessionLifetime.Seconds()), Expires: time.Now().Add(ownerauth.SessionLifetime), SameSite: http.SameSiteStrictMode, Secure: secureRequest(r)})
 		jsonOut(w, 200, map[string]bool{"ok": true})
 		return
 	}
@@ -148,7 +189,7 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 503, "authentication unavailable")
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: "owner_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: "owner_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secureRequest(r)})
 		jsonOut(w, 200, map[string]bool{"ok": true})
 		return
 	}
@@ -202,7 +243,7 @@ func cookie(r *http.Request, n string) string {
 	return c.Value
 }
 func (a *API) auth(r *http.Request) bool {
-	if a.o.AdminPassword == "" && a.loopback() {
+	if a.o.AdminPassword == "" && a.trustedDirect(r) {
 		return true
 	}
 	id := cookie(r, "owner_session")
@@ -250,7 +291,7 @@ func (a *API) renewSession(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: "owner_session", Value: id, Path: "/", HttpOnly: true, MaxAge: int(ownerauth.SessionLifetime.Seconds()), Expires: time.Now().Add(ownerauth.SessionLifetime), SameSite: http.SameSiteStrictMode, Secure: r.TLS != nil})
+	http.SetCookie(w, &http.Cookie{Name: "owner_session", Value: id, Path: "/", HttpOnly: true, MaxAge: int(ownerauth.SessionLifetime.Seconds()), Expires: time.Now().Add(ownerauth.SessionLifetime), SameSite: http.SameSiteStrictMode, Secure: secureRequest(r)})
 }
 func (a *API) mutation(r *http.Request) bool {
 	c, e := r.Cookie("owner_csrf")

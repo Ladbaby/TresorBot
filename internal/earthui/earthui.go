@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -88,14 +89,14 @@ func New(opts Options) http.Handler {
 			http.Error(w, "session unavailable", 500)
 			return
 		}
-		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(365 * 24 * time.Hour)})
+		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(365 * 24 * time.Hour), Secure: secureRequest(r)})
 		csrf := make([]byte, 32)
 		if _, err := rand.Read(csrf); err != nil {
 			http.Error(w, "csrf unavailable", 500)
 			return
 		}
 		csrfToken := base64.RawURLEncoding.EncodeToString(csrf)
-		http.SetCookie(w, &http.Cookie{Name: "earth_csrf", Value: csrfToken, Path: "/", SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(365 * 24 * time.Hour)})
+		http.SetCookie(w, &http.Cookie{Name: "earth_csrf", Value: csrfToken, Path: "/", SameSite: http.SameSiteStrictMode, Expires: time.Now().Add(365 * 24 * time.Hour), Secure: secureRequest(r)})
 		writeJSON(w, map[string]any{"csrf_token": csrfToken})
 	})
 	mux.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -109,7 +110,7 @@ func New(opts Options) http.Handler {
 				return
 			}
 		}
-		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", HttpOnly: true, MaxAge: -1, SameSite: http.SameSiteStrictMode})
+		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", HttpOnly: true, MaxAge: -1, SameSite: http.SameSiteStrictMode, Secure: secureRequest(r)})
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.Handle("GET /api/status", protect(opts, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -216,6 +217,21 @@ func session(r *http.Request, auth Sessions) string {
 	}
 	return c.Value
 }
+// secureRequest reports whether the client reached us over HTTPS, directly or
+// through a TLS-terminating proxy. Behind nginx r.TLS is nil on the upstream
+// connection, so the Secure flag must also honour X-Forwarded-Proto; trusting
+// that header only adds the flag and never removes protection.
+func secureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if v := r.Header.Get("X-Forwarded-Proto"); v != "" {
+		first := strings.TrimSpace(strings.Split(v, ",")[0])
+		return strings.EqualFold(first, "https")
+	}
+	return false
+}
+
 func validCSRF(r *http.Request) bool {
 	c, e := r.Cookie("earth_csrf")
 	return e == nil && c.Value != "" && subtle.ConstantTimeCompare([]byte(c.Value), []byte(r.Header.Get("X-CSRF-Token"))) == 1
@@ -229,7 +245,7 @@ func csrfCookie(w http.ResponseWriter, r *http.Request) (string, error) {
 		return "", e
 	}
 	v := base64.RawURLEncoding.EncodeToString(b)
-	http.SetCookie(w, &http.Cookie{Name: "earth_csrf", Value: v, Path: "/", SameSite: http.SameSiteStrictMode, MaxAge: 365 * 86400, Secure: r.TLS != nil})
+	http.SetCookie(w, &http.Cookie{Name: "earth_csrf", Value: v, Path: "/", SameSite: http.SameSiteStrictMode, MaxAge: 365 * 86400, Secure: secureRequest(r)})
 	return v, nil
 }
 func renew(w http.ResponseWriter, r *http.Request, auth Sessions) {
@@ -242,7 +258,7 @@ func renew(w http.ResponseWriter, r *http.Request, auth Sessions) {
 			return
 		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: v, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 365 * 86400, Expires: time.Now().Add(365 * 24 * time.Hour), Secure: r.TLS != nil})
+	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: v, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 365 * 86400, Expires: time.Now().Add(365 * 24 * time.Hour), Secure: secureRequest(r)})
 }
 func decode(r *http.Request, dst any) error {
 	d := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
