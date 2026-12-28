@@ -524,7 +524,7 @@ func TestInputBounds(t *testing.T) {
 	if err := s.ReplaceContacts(b.ID, make([]Contact, 257)); !errors.Is(err, ErrInvalid) {
 		t.Fatal("contacts bound", err)
 	}
-	if _, _, err := s.AdmitTask(b.ID, "", "", []byte(`"`+strings.Repeat("x", 1<<20)+`"`)); !errors.Is(err, ErrInvalid) {
+	if _, _, err := s.AdmitTask(b.ID, "", "", []byte(`"`+strings.Repeat("x", 16<<20)+`"`)); !errors.Is(err, ErrInvalid) {
 		t.Fatal("input bound", err)
 	}
 }

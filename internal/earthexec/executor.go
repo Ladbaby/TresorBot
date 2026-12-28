@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"tresorbot/internal/agent"
@@ -104,7 +105,18 @@ func (e *Executor) Execute(ctx context.Context, a contracts.Assign, started func
 			return result, ErrInvalidInput
 		}
 		messages = chat.Messages
-		task.Text = messages[len(messages)-1].Content
+		last := messages[len(messages)-1]
+		task.Text = last.Content
+		// Agent adapters take a plain prompt, so an image attached to the turn
+		// cannot reach this path. Say so in the prompt rather than dropping it
+		// silently: the person should not believe the agent saw a picture.
+		if len(last.Images) > 0 {
+			noun := "image"
+			if len(last.Images) > 1 {
+				noun = "images"
+			}
+			task.Text = strings.TrimSpace(task.Text + "\n\n[" + strconv.Itoa(len(last.Images)) + " " + noun + " attached; an agent runtime cannot view them]")
+		}
 	}
 	if !filepath.IsAbs(bot.Workspace) {
 		return result, fmt.Errorf("%w: workspace must be absolute", ErrInvalidInput)

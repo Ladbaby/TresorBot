@@ -9,7 +9,7 @@ import (
 // DecodeBody accepts the public Tresor Payload representation. The bridge plugin
 // may already decode UTF-8 JSON; supporting both keeps the service wire explicit.
 func DecodeBody(raw json.RawMessage) (json.RawMessage, error) {
-	if len(raw) > 1<<20 {
+	if len(raw) > int(MaxBodyBytes) {
 		return nil, errors.New("body exceeds limit")
 	}
 	var wrapper struct {
@@ -38,7 +38,7 @@ func DecodeBody(raw json.RawMessage) (json.RawMessage, error) {
 	default:
 		return nil, errors.New("unsupported body encoding")
 	}
-	if len(b) > 1<<20 || !json.Valid(b) {
+	if len(b) > int(MaxBodyBytes) || !json.Valid(b) {
 		return nil, errors.New("invalid body")
 	}
 	return b, nil

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"tresorbot/internal/chatinput"
 	"tresorbot/internal/directchat"
 	"tresorbot/internal/store"
 )
@@ -193,10 +194,7 @@ func (l *localChat) settle(task store.Task, state string, result map[string]any)
 func chatMessages(input json.RawMessage) ([]directchat.Message, error) {
 	var payload struct {
 		Chat struct {
-			Messages []struct {
-				Role    string `json:"role"`
-				Content string `json:"content"`
-			} `json:"messages"`
+			Messages []chatinput.Message `json:"messages"`
 		} `json:"chat"`
 	}
 	if err := json.Unmarshal(input, &payload); err != nil {
@@ -211,7 +209,7 @@ func chatMessages(input json.RawMessage) ([]directchat.Message, error) {
 		if role == "" {
 			continue
 		}
-		out = append(out, directchat.Message{Role: role, Content: m.Content})
+		out = append(out, directchat.Message{Role: role, Content: m.Content, Images: m.Images})
 	}
 	if len(out) == 0 {
 		return nil, errors.New("the turn has no usable messages")

@@ -19,6 +19,11 @@ import (
 
 const Version = "integration.v1"
 
+// MaxBodyBytes bounds one integration call. A prepared payload carries the
+// client's request body, which may contain images, so the ceiling is far above
+// a text-only envelope but still finite.
+const MaxBodyBytes int64 = 16 << 20
+
 type HookExecution struct {
 	ID         string `json:"id"`
 	Subject    string `json:"subject"`
@@ -109,7 +114,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		Version string          `json:"version"`
 		Payload json.RawMessage `json:"payload"`
 	}
-	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxBodyBytes))
 	d.DisallowUnknownFields()
 	if d.Decode(&envelope) != nil || envelope.Version != Version || len(envelope.Payload) == 0 || bytes.Equal(envelope.Payload, []byte("null")) {
 		fail(w, 400, "invalid_envelope")

@@ -116,9 +116,10 @@ func TestParseRejectsUnsupportedSemantics(t *testing.T) {
 		{"tools", `{"model":"a","tools":[],"messages":[{"role":"user","content":"x"}]}`},
 		{"unknown message field", `{"model":"a","messages":[{"role":"assistant","tool_calls":[],"content":"x"}]}`},
 		{"unknown field foo", `{"model":"a","messages":[{"role":"assistant","foo":"bar","content":"x"}]}`},
-		{"structured reasoning_content", `{"model":"a","messages":[{"role":"assistant","reasoning_content":[{"type":"text"}],"content":"x"}]}`},
-		{"reasoning_details", `{"model":"a","messages":[{"role":"assistant","reasoning_details":[],"content":"x"}]}`},
-		{"image content", `{"model":"a","messages":[{"role":"user","content":[{"type":"image_url"}]}]}`},
+		{"image without url", `{"model":"a","messages":[{"role":"user","content":[{"type":"image_url"}]}]}`},
+		{"unknown content part", `{"model":"a","messages":[{"role":"user","content":[{"type":"input_audio","data":"x"}]}]}`},
+		{"unsupported image media", `{"model":"a","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/svg+xml;base64,AAAA"}}]}]}`},
+		{"oversized image", `{"model":"a","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", 2*1024*1024) + `"}}]}]}`},
 		{"unsupported role", `{"model":"a","messages":[{"role":"tool","content":"x"}]}`},
 		{"bad stream", `{"model":"a","stream":"yes","messages":[{"role":"user","content":"x"}]}`},
 		{"trailing value", `{"model":"a","messages":[{"role":"user","content":"x"}]} {}`},
@@ -129,6 +130,42 @@ func TestParseRejectsUnsupportedSemantics(t *testing.T) {
 				t.Fatal("expected rejection")
 			}
 		})
+	}
+}
+
+func TestParseAcceptsImagesAndReasoningBlocks(t *testing.T) {
+	raw := json.RawMessage(`{"model":"a","messages":[
+		{"role":"user","content":[{"type":"text","text":"what is this"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"text","text":"a cat"}],"reasoning_content":[{"type":"text","text":"hmm"}],"reasoning_details":[{"type":"reasoning.text","text":"hmm"}]},
+		{"role":"user","content":"and this?","reasoning_content":"ignored"}
+	]}`)
+	in, err := Parse(raw, "a")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if len(in.Messages) != 3 {
+		t.Fatalf("messages=%d", len(in.Messages))
+	}
+	if in.Messages[0].Content != "what is this" || len(in.Messages[0].Images) != 1 {
+		t.Fatalf("image message = %+v", in.Messages[0])
+	}
+	if in.Messages[1].Content != "a cat" {
+		t.Fatalf("assistant content = %q", in.Messages[1].Content)
+	}
+	encoded, err := json.Marshal(in.Messages[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), "image_url") {
+		t.Fatalf("image lost in round trip: %s", encoded)
+	}
+	var back Message
+	if err := json.Unmarshal(encoded, &back); err != nil || len(back.Images) != 1 {
+		t.Fatalf("unmarshal round trip: %v %+v", err, back)
+	}
+	// Reasoning text must never reach the rendered prompt.
+	if strings.Contains(in.Prompt(), "hmm") {
+		t.Fatalf("prompt leaked reasoning: %q", in.Prompt())
 	}
 }
 

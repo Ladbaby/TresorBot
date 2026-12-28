@@ -49,7 +49,12 @@ type Report struct {
 	Payload                json.RawMessage
 }
 
-func validJSON(b []byte) bool { return len(b) <= 1<<20 && json.Valid(b) }
+// maxTaskJSONBytes bounds any stored task payload. It is large enough for a
+// conversation carrying images (base64 inflates the bytes by a third) and small
+// enough that a hostile request cannot fill the database.
+const maxTaskJSONBytes = 16 << 20
+
+func validJSON(b []byte) bool { return len(b) <= maxTaskJSONBytes && json.Valid(b) }
 
 // canonicalJSON normalizes object ordering/whitespace without rounding numbers.
 func canonicalJSON(b []byte) ([]byte, error) {

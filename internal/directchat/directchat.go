@@ -58,10 +58,35 @@ type Config struct {
 	Timeout time.Duration
 }
 
-// Message is one turn of the conversation sent to the model.
+// Message is one turn of the conversation sent to the model. Content is text;
+// Images are attached pictures as data: or http(s) URLs. A message with images
+// is sent as a list of content parts, which is what the gateway expects.
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role    string
+	Content string
+	Images  []string
+}
+
+// MarshalJSON writes the shape a chat client sends: a plain string for text, a
+// list of parts when the message carries images.
+func (m Message) MarshalJSON() ([]byte, error) {
+	if len(m.Images) == 0 {
+		return json.Marshal(struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		}{m.Role, m.Content})
+	}
+	parts := make([]map[string]any, 0, len(m.Images)+1)
+	if m.Content != "" {
+		parts = append(parts, map[string]any{"type": "text", "text": m.Content})
+	}
+	for _, image := range m.Images {
+		parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": image}})
+	}
+	return json.Marshal(struct {
+		Role    string           `json:"role"`
+		Content []map[string]any `json:"content"`
+	}{m.Role, parts})
 }
 
 // Reply is what the model answered.
