@@ -178,6 +178,8 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.events(w, r)
 	case "environments":
 		a.environmentsRoute(w, r, parts)
+	case "appearance":
+		a.appearanceRoute(w, r, parts)
 	case "tresor":
 		// GET /api/tresor is the pairing form's starting state; the two POST
 		// routes are probe and connect. Modelled as subresources of one object
@@ -340,6 +342,8 @@ func writeErr(w http.ResponseWriter, status int, s string) {
 		code = "method_not_allowed"
 	case 409:
 		code = "conflict"
+	case 413:
+		code = "too_large"
 	case 500:
 		code = "internal_error"
 	case 503:
@@ -358,6 +362,9 @@ func errStatus(e error) int {
 		return 409
 	}
 	if errors.Is(e, store.ErrInvalid) || errors.Is(e, memory.ErrInvalid) {
+		return 400
+	}
+	if errors.Is(e, store.ErrAppearanceFormat) || errors.Is(e, store.ErrAppearanceSize) {
 		return 400
 	}
 	return 500

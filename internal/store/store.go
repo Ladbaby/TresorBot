@@ -60,7 +60,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 17
+const supportedSchema = 18
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -309,6 +309,20 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration 17: %w", err)
 		}
 		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(17)`); err != nil {
+			return err
+		}
+	}
+	if version < 18 {
+		// A client shows a picture beside each bot and around the app itself: the
+		// person's avatar, a background shared by the whole app, and one avatar and
+		// background per bot. They are kept here so they follow the person between
+		// devices instead of living only on one phone. Each slot is one row keyed
+		// by scope, owner and slot, holding the image bytes; the size and digest
+		// columns describe the bytes so a list never has to read them.
+		if _, err = tx.Exec(`CREATE TABLE appearance_assets(scope TEXT NOT NULL CHECK(scope IN('owner','bot')),owner_id TEXT NOT NULL DEFAULT '',slot TEXT NOT NULL CHECK(slot IN('avatar','background')),content_type TEXT NOT NULL,data BLOB NOT NULL,size INTEGER NOT NULL,digest TEXT NOT NULL,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,PRIMARY KEY(scope,owner_id,slot))`); err != nil {
+			return fmt.Errorf("migration 18: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(18)`); err != nil {
 			return err
 		}
 	}

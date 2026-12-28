@@ -287,6 +287,11 @@ func (s *Store) DeleteBot(id string) error {
 	if _, err = tx.Exec(`DELETE FROM contacts WHERE sender=? OR target=?`, id, id); err != nil {
 		return err
 	}
+	// A deleted bot's pictures go with it: they belong to that bot and nothing
+	// can reach them once it is gone.
+	if err = deleteBotAppearance(tx, id); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 func (s *Store) ReplaceContacts(id string, contacts []Contact) error {
