@@ -81,10 +81,16 @@ func ChatInvoker(st *store.Store, wake func(), parse func(json.RawMessage, strin
 		}
 		if err != nil {
 			code := 503
-			if err == store.ErrConflict {
+			switch {
+			case err == store.ErrConversationBusy:
+				// The previous turn is still running: the client should retry.
+				chatFailure(w, 503, "conversation_busy")
+				return
+			case err == store.ErrConflict:
 				code = 409
-			}
-			if err == store.ErrInvalid {
+				chatFailure(w, code, "conversation_conflict")
+				return
+			case err == store.ErrInvalid:
 				code = 400
 			}
 			chatFailure(w, code, "task_admission_failed")

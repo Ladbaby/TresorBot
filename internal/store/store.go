@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	_ "modernc.org/sqlite"
+	"tresorbot/internal/chatinput"
 )
 
 var (
@@ -58,7 +60,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 16
+const supportedSchema = 17
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -295,7 +297,191 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
+	if version < 17 {
+		// A conversation's client-side identity no longer includes the system
+		// prompt (see Tresor's initialContent): a client rewrites it as it likes
+		// -- Cherry Studio adds "## Answer Retry" on regenerate -- and a changed
+		// identity forks the conversation and loses the runtime pin stored
+		// against the old key. Existing conversations still carry a key derived
+		// with the prompt, so move those to the prompt-free derivation -- and
+		// merge the forks the old scheme produced.
+		if err = migrateConversationIdentity(tx); err != nil {
+			return fmt.Errorf("migration 17: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(17)`); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// migrateConversationIdentity rewrites conversation keys derived from the
+// opening message plus the client's system prompt into the prompt-free
+// derivation, and folds the conversations a prompt change had forked into one.
+//
+// Only keys whose old derivation can be reproduced from the stored transcript
+// are touched. A conversation whose key cannot be explained that way was
+// written by some other scheme (an environment's own identity, a client that
+// names its conversations) and is left exactly as it is.
+func migrateConversationIdentity(tx *sql.Tx) error {
+	type row struct{ id, botID, scope, session, input, modified string }
+	rows, err := tx.Query(`SELECT c.id,c.bot_id,c.scope,c.session_id,c.last_input,COALESCE((SELECT updated_at FROM tasks t WHERE t.id=c.task_id),'') FROM conversations c`)
+	if err != nil {
+		return err
+	}
+	var all []row
+	for rows.Next() {
+		var c row
+		if err = rows.Scan(&c.id, &c.botID, &c.scope, &c.session, &c.input, &c.modified); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, c)
+	}
+	rows.Close()
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	type move struct{ id, botID, scope, oldKey, newKey, modified string }
+	var moves []move
+	for _, c := range all {
+		key, suffix := splitClosedSession(c.session)
+		// A closed conversation is history: it is not reached by any identity
+		// and renaming it could only collide with the row it was closed for.
+		if suffix != "" || key == "" || !isConversationKeyHash(key) {
+			continue
+		}
+		var payload struct {
+			Chat chatinput.Input `json:"chat"`
+		}
+		if json.Unmarshal([]byte(c.input), &payload) != nil {
+			continue
+		}
+		var system *chatinput.Message
+		firstUser, found := "", false
+		for i := range payload.Chat.Messages {
+			m := payload.Chat.Messages[i]
+			if m.Role == "system" || m.Role == "developer" {
+				if system == nil {
+					copied := m
+					system = &copied
+				}
+				continue
+			}
+			if m.Role == "user" {
+				firstUser, found = m.Content, true
+				break
+			}
+		}
+		if !found || firstUser == "" {
+			continue
+		}
+		oldPrefix := map[string]any{"first_user": firstUser}
+		if system != nil {
+			oldPrefix[system.Role] = map[string]any{"role": system.Role, "content": system.Content}
+		}
+		oldRaw, _ := json.Marshal(oldPrefix)
+		if NormalizeConversationKey(string(oldRaw)) != key {
+			continue
+		}
+		newRaw, _ := json.Marshal(map[string]any{"first_user": firstUser})
+		newKey := NormalizeConversationKey(string(newRaw))
+		if newKey != key {
+			moves = append(moves, move{c.id, c.botID, c.scope, key, newKey, c.modified})
+		}
+	}
+	if len(moves) == 0 {
+		return nil
+	}
+	// One identity may now resolve to several conversations, because the prompt
+	// change that used to rename them forked them instead. They are one
+	// conversation: the one with the latest turn survives and the rest are
+	// closed, kept as history under their own suffix.
+	type identity struct{ botID, scope, key string }
+	type candidate struct{ id, modified string }
+	groups := map[identity][]candidate{}
+	oldKeys := map[identity][]string{}
+	var order []identity
+	for _, m := range moves {
+		g := identity{m.botID, m.scope, m.newKey}
+		if _, ok := groups[g]; !ok {
+			order = append(order, g)
+			oldKeys[g] = append(oldKeys[g], g.key)
+		}
+		groups[g] = append(groups[g], candidate{m.id, m.modified})
+		oldKeys[g] = append(oldKeys[g], m.oldKey)
+	}
+	for _, g := range order {
+		members := groups[g]
+		// A row that already holds the new identity is newer than any move:
+		// turns have been arriving under the new key already.
+		var existing candidate
+		switch err = tx.QueryRow(`SELECT c.id,COALESCE((SELECT updated_at FROM tasks t WHERE t.id=c.task_id),'') FROM conversations c WHERE bot_id=? AND scope=? AND session_id=?`, g.botID, g.scope, g.key).Scan(&existing.id, &existing.modified); err {
+		case nil:
+			members = append([]candidate{existing}, members...)
+		case sql.ErrNoRows:
+		default:
+			return err
+		}
+		survivor := 0
+		for i := range members {
+			if members[i].modified > members[survivor].modified {
+				survivor = i
+			}
+		}
+		// Close the others first: the survivor needs the identity to itself.
+		for i, m := range members {
+			if i == survivor {
+				continue
+			}
+			if _, err = tx.Exec(`UPDATE conversations SET session_id=session_id || ':closed:' || id WHERE id=?`, m.id); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.Exec(`UPDATE conversations SET session_id=? WHERE id=? AND session_id<>?`, g.key, members[survivor].id, g.key); err != nil {
+			return err
+		}
+		// The runtime pin moves with the conversation, keeping the most
+		// recently set one: a pin is the conversation's chosen runtime, and
+		// losing it would silently move the conversation off its machine.
+		args := []any{g.botID}
+		marks := ""
+		for i, k := range oldKeys[g] {
+			args = append(args, k)
+			if i > 0 {
+				marks += ","
+			}
+			marks += "?"
+		}
+		pinRows, err := tx.Query(`SELECT COALESCE(runner_id,''),adapter,compacted,updated_at FROM conversation_runtimes WHERE bot_id=? AND conversation_key IN(`+marks+`) ORDER BY updated_at DESC`, args...)
+		if err != nil {
+			return err
+		}
+		var pins []struct{ runner, adapter, compacted, updated string }
+		for pinRows.Next() {
+			var p struct{ runner, adapter, compacted, updated string }
+			if err = pinRows.Scan(&p.runner, &p.adapter, &p.compacted, &p.updated); err != nil {
+				pinRows.Close()
+				return err
+			}
+			pins = append(pins, p)
+		}
+		pinRows.Close()
+		if err = pinRows.Err(); err != nil {
+			return err
+		}
+		if len(pins) == 0 {
+			continue
+		}
+		if _, err = tx.Exec(`DELETE FROM conversation_runtimes WHERE bot_id=? AND conversation_key IN(`+marks+`)`, args...); err != nil {
+			return err
+		}
+		pin := pins[0]
+		if _, err = tx.Exec(`INSERT INTO conversation_runtimes(bot_id,conversation_key,runner_id,adapter,compacted,updated_at) VALUES(?,?,NULLIF(?,''),?,?,?)`, g.botID, g.key, pin.runner, pin.adapter, pin.compacted, pin.updated); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // migrateConversationKeys hashes conversation session ids and runtime pins that

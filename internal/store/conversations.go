@@ -311,13 +311,70 @@ func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input
 			Text string `json:"text"`
 		}
 		answered := previous.State == "completed" && json.Unmarshal(previous.Result, &result) == nil && result.Text != ""
-		expected := append([]chatinput.Message(nil), old.Chat.Messages...)
-		if answered {
-			expected = append(expected, chatinput.Message{Role: "assistant", Content: result.Text})
+		// The transcript the client sends is not the authority on what the
+		// conversation contains: the stored turn is. A client cannot be counted
+		// on to carry an answer it may never have received (a phone whose socket
+		// dropped mid-turn, an app that failed before rendering it) and it
+		// rewrites its own system prompt whenever it likes (Cherry Studio adds
+		// "## Answer Retry" to it). Comparing what the person asked instead of
+		// every byte lets the stored answer be restored into the history rather
+		// than refusing the next message for good.
+		var storedDialogue, incomingDialogue, incomingSystem []chatinput.Message
+		for _, m := range old.Chat.Messages {
+			if m.Role != "system" && m.Role != "developer" {
+				storedDialogue = append(storedDialogue, m)
+			}
 		}
-		if len(chat.Messages) != len(expected)+1 || !reflect.DeepEqual(chat.Messages[:len(expected)], expected) || chat.Messages[len(expected)].Role != "user" {
+		for _, m := range chat.Messages {
+			if m.Role == "system" || m.Role == "developer" {
+				incomingSystem = append(incomingSystem, m)
+				continue
+			}
+			incomingDialogue = append(incomingDialogue, m)
+		}
+		storedUsers, incomingUsers := userTurns(storedDialogue), userTurns(incomingDialogue)
+		// The identical request again, already answered: hand back the admitted
+		// task so a client whose connection dropped can replay the answer it
+		// already has instead of the work being done twice. Re-running a turn
+		// whose effects are already out in the world is the one thing this must
+		// not do, and the transcript alone cannot tell a lost answer from a
+		// deliberate repeat.
+		if answered && reflect.DeepEqual(chat.Messages, old.Chat.Messages) {
+			t, e := getTask(tx, previous.ID)
+			return t, false, e
+		}
+		// Everything else is either the next turn or the same question asked
+		// again. The next turn is the ordinary case: the stored dialogue, its
+		// answer restored when the client's copy lacks it, plus the new user
+		// message.
+		var transcript []chatinput.Message
+		switch {
+		case reflect.DeepEqual(incomingUsers, storedUsers):
+			// The same questions, asked again: a retry of a turn that produced
+			// nothing, or a regenerate whose prompt changed. The turn is admitted
+			// over the stored dialogue, whose last message is the question, so the
+			// model sees one continuous conversation.
+			transcript = storedDialogue
+		case len(incomingUsers) == len(storedUsers)+1 &&
+			reflect.DeepEqual(incomingUsers[:len(storedUsers)], storedUsers) &&
+			incomingDialogue[len(incomingDialogue)-1].Role == "user":
+			transcript = append([]chatinput.Message(nil), storedDialogue...)
+			if answered {
+				transcript = append(transcript, chatinput.Message{Role: "assistant", Content: result.Text})
+			}
+			transcript = append(transcript, incomingDialogue[len(incomingDialogue)-1])
+		default:
 			return Task{}, false, ErrConflict
 		}
+		if len(transcript) == 0 || transcript[len(transcript)-1].Role != "user" {
+			return Task{}, false, ErrInvalid
+		}
+		rebuilt := append(append([]chatinput.Message(nil), incomingSystem...), transcript...)
+		chatJSON, err := json.Marshal(chatinput.Input{Model: chat.Model, Messages: rebuilt, Stream: chat.Stream})
+		if err != nil {
+			return Task{}, false, err
+		}
+		payload["chat"] = chatJSON
 	} else if err == sql.ErrNoRows {
 		conversationID = uuid.NewString()
 		if _, err = tx.Exec(`INSERT INTO conversations(id,bot_id,scope,session_id,last_input,task_id) VALUES(?,?,?,?,?,NULL)`, conversationID, botID, scope, sessionID, canonical); err != nil {
@@ -358,4 +415,21 @@ func (s *Store) AdmitConversationTask(botID, scope, key, sessionID string, input
 func requestHash(botID string, canonical []byte) string {
 	sum := sha256.Sum256(append(append([]byte(botID), 0), canonical...))
 	return hex.EncodeToString(sum[:])
+}
+
+// userTurns are the messages a client's own words produced, in order.
+//
+// They are the part of a transcript a client cannot invent or forget: a client
+// re-sends what the user typed, and whether it also holds the assistant's reply
+// depends on whether that reply ever reached it. Comparing these rather than the
+// whole transcript is what lets an answer the client never received be restored
+// from the record instead of refusing its next message for good.
+func userTurns(messages []chatinput.Message) []chatinput.Message {
+	var out []chatinput.Message
+	for _, m := range messages {
+		if m.Role == "user" {
+			out = append(out, m)
+		}
+	}
+	return out
 }
