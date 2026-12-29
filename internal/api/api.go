@@ -20,8 +20,8 @@ import (
 	"tresorbot/internal/environments"
 	"tresorbot/internal/memory"
 	"tresorbot/internal/ownerauth"
-	"tresorbot/internal/tresor"
 	"tresorbot/internal/store"
+	"tresorbot/internal/tresor"
 )
 
 type Options struct {
@@ -47,6 +47,16 @@ type Options struct {
 	// operator types anything: the configured gateway URL and whether a
 	// password is on file. The stored password itself is never returned.
 	PairingState func() any
+	// Channels is the round worker the channel routes nudge after a message is
+	// posted. Nil disables /api/channels with a clear 503 rather than leaving
+	// the routes half-working.
+	Channels ChannelRounds
+}
+
+// ChannelRounds is the slice of the channel worker the API needs: admitting a
+// round is a store write, and the worker has to be woken to run it.
+type ChannelRounds interface {
+	Wake()
 }
 
 // TresorPairing is the slice of gateway pairing the dashboard needs.
@@ -219,6 +229,8 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.events(w, r)
 	case "environments":
 		a.environmentsRoute(w, r, parts)
+	case "channels":
+		a.channelsRoute(w, r, parts)
 	case "appearance":
 		a.appearanceRoute(w, r, parts)
 	case "tresor":

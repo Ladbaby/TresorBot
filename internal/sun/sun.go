@@ -14,6 +14,7 @@ import (
 	"tresorbot/internal/api"
 	"tresorbot/internal/bottools"
 	"tresorbot/internal/bridge"
+	"tresorbot/internal/channels"
 	"tresorbot/internal/config"
 	"tresorbot/internal/directchat"
 	"tresorbot/internal/environments"
@@ -38,6 +39,9 @@ type Application struct {
 	dispatch     *dispatchLoop
 	followups    *followUpPump
 	environments *environments.Manager
+	// channels runs channel rounds. Nil when the channel schema could not be
+	// reached at startup; the API then answers 503 rather than half-working.
+	channels *channels.Service
 
 	// mu guards the pairing-swappable pieces and the current config snapshot.
 	// The Connect Tresor and Connect to Sun forms replace these while Sun runs,
@@ -179,6 +183,14 @@ func Open(c config.Config) (*Application, error) {
 		app.dispatch.Wake()
 		app.wakeChat()
 	}
+	// Channels decide who answers an owner's message and assemble the transcript
+	// each member reads; the answers themselves still go through the ordinary
+	// chat pipeline, so wakeAll is all the round worker needs.
+	app.channels, err = channels.Open(channels.Options{Store: s, Wake: wakeAll, Logf: log.Printf})
+	if err != nil {
+		log.Printf("channels disabled: %v", err)
+		app.channels = nil
+	}
 	app.environments, err = environments.Open(environments.OptionsFromConfig(c, s, wakeAll))
 	if err != nil {
 		log.Printf("environments disabled: %v", err)
@@ -205,7 +217,7 @@ func Open(c config.Config) (*Application, error) {
 	// so plainly instead of offering an action that cannot work.
 	app.refreshTresorAdmin(c)
 
-	h := api.New(s, m, api.Options{OwnerAuth: sessions, AdminPassword: c.AdminPassword, BindAddr: c.BindAddr, MemoryRoot: c.MemoryRoot, RunnerStatus: app.hub.Status, RunnerChanged: app.hub.Invalidate, TasksChanged: app.dispatch.Wake, Environments: app.environments, EnvironmentsDir: environmentDir(c), Tresor: app.tresorAdminGetter(), Pairing: app, PairingState: app.PairingState})
+	h := api.New(s, m, api.Options{OwnerAuth: sessions, AdminPassword: c.AdminPassword, BindAddr: c.BindAddr, MemoryRoot: c.MemoryRoot, RunnerStatus: app.hub.Status, RunnerChanged: app.hub.Invalidate, TasksChanged: app.dispatch.Wake, Environments: app.environments, EnvironmentsDir: environmentDir(c), Tresor: app.tresorAdminGetter(), Pairing: app, PairingState: app.PairingState, Channels: app.channels})
 	mux := http.NewServeMux()
 	// Mounted unconditionally so a pair made after startup is reachable without a
 	// restart; no integration configured answers 404 not_configured.
@@ -361,6 +373,11 @@ func (a *Application) Close() error {
 			cancel()
 		}
 		hubErr := a.hub.Close()
+		// Channel rounds admit chat turns, so they stop before the chat worker does:
+		// a round still asking a member would otherwise be abandoned mid-turn.
+		if a.channels != nil {
+			a.channels.Close()
+		}
 		// Chat stops before the store closes: an answer being written must finish
 		// or be abandoned, not race the database shutting down. The follow-up pump
 		// is in the same position, and stops after the inputs so it cannot admit a
