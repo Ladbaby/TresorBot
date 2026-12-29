@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"tresorbot/internal/store"
@@ -144,22 +145,35 @@ func ChatInvoker(st *store.Store, wake func(), parse func(json.RawMessage, strin
 					return
 				}
 				var result struct {
-					Text     string          `json:"text"`
-					Usage    json.RawMessage `json:"usage"`
-					Model    string          `json:"model"`
-					Provider string          `json:"provider"`
+					Text      string          `json:"text"`
+					Reasoning string          `json:"reasoning"`
+					Usage     json.RawMessage `json:"usage"`
+					Model     string          `json:"model"`
+					Provider  string          `json:"provider"`
 				}
 				if json.Unmarshal(task.Result, &result) != nil {
 					failure(502, "invalid_task_result")
 					return
 				}
 				usage := taskUsage(result.Usage)
+				reasoning := strings.TrimSpace(result.Reasoning)
 				base := map[string]any{"id": "chatcmpl-" + task.ID, "created": time.Now().Unix(), "model": bot.Alias}
 				base["tresorbot"] = map[string]any{"task_id": task.ID, "session_id": sessionID, "usage_scope": "task", "usage": usage, "pi_usage": result.Usage, "model": result.Model, "provider": result.Provider}
+				// The model's own thinking travels back in the OpenAI shape a
+				// client already knows (reasoning_content), so a chat turn
+				// answered by Sun shows real reasoning instead of a placeholder.
+				content := map[string]any{"role": "assistant", "content": result.Text}
+				if reasoning != "" {
+					content["reasoning_content"] = reasoning
+				}
 				if stream {
 					w.Header().Set("Content-Type", "text/event-stream")
 					base["object"] = "chat.completion.chunk"
-					base["choices"] = []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant", "content": result.Text}, "finish_reason": nil}}
+					delta := map[string]any{"role": "assistant", "content": result.Text}
+					if reasoning != "" {
+						delta["reasoning_content"] = reasoning
+					}
+					base["choices"] = []any{map[string]any{"index": 0, "delta": delta, "finish_reason": nil}}
 					b, _ := json.Marshal(base)
 					fmt.Fprintf(w, "data: %s\n\n", b)
 					base["choices"] = []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}}
@@ -181,7 +195,7 @@ func ChatInvoker(st *store.Store, wake func(), parse func(json.RawMessage, strin
 					if usage != nil {
 						base["usage"] = usage
 					}
-					base["choices"] = []any{map[string]any{"index": 0, "message": map[string]string{"role": "assistant", "content": result.Text}, "finish_reason": "stop"}}
+					base["choices"] = []any{map[string]any{"index": 0, "message": content, "finish_reason": "stop"}}
 					_ = json.NewEncoder(w).Encode(base)
 				}
 				return

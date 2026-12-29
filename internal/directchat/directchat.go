@@ -94,6 +94,9 @@ type Reply struct {
 	Text       string
 	Model      string
 	StopReason string
+	// Reasoning is the model's thinking before the answer, when the endpoint
+	// reported it. Empty when the model does not expose one.
+	Reasoning string
 }
 
 type request struct {
@@ -115,6 +118,12 @@ type response struct {
 	Choices []struct {
 		Message struct {
 			Content string `json:"content"`
+			// Reasoning is the model's own thinking before it answered
+			// (DeepSeek-style reasoning_content, or the older reasoning
+			// field). It travels back with the answer so a client can show it
+			// in a collapsible block instead of losing it.
+			Reasoning    string `json:"reasoning_content"`
+			ReasoningAlt string `json:"reasoning"`
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -123,14 +132,17 @@ type response struct {
 	} `json:"error"`
 }
 
-// streamChunk is one SSE frame's data payload. Only the visible answer is read:
-// reasoning_content is thinking the model did not address to the user, and tool
-// call fragments are executed by the gateway, so neither belongs in a reply.
+// streamChunk is one SSE frame's data payload. reasoning_content is not answer
+// text, but it is the model's thinking: it is collected and returned beside
+// the visible text. Tool call fragments are executed by the gateway and are not
+// forwarded.
 type streamChunk struct {
 	Model   string `json:"model"`
 	Choices []struct {
 		Delta struct {
-			Content string `json:"content"`
+			Content      string `json:"content"`
+			Reasoning    string `json:"reasoning_content"`
+			ReasoningAlt string `json:"reasoning"`
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
@@ -274,7 +286,12 @@ func readReply(body io.Reader) (Reply, error) {
 	if len(parsed.Choices) == 0 {
 		return Reply{}, errors.New("the model returned no answer")
 	}
-	return finalReply(parsed.Model, parsed.Choices[0].Message.Content, parsed.Choices[0].FinishReason)
+	msg := parsed.Choices[0].Message
+	reasoning := msg.Reasoning
+	if reasoning == "" {
+		reasoning = msg.ReasoningAlt
+	}
+	return finalReply(parsed.Model, msg.Content, reasoning, parsed.Choices[0].FinishReason)
 }
 
 // bufferedReply pulls the server's error message out of a JSON body, for the
@@ -304,6 +321,7 @@ func streamedReply(body io.Reader) (Reply, error) {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 4096), int(MaxResponseBytes))
 	var answer strings.Builder
+	var reasoning strings.Builder
 	model, finish := "", ""
 	terminated, sawFrame := false, false
 	for scanner.Scan() {
@@ -329,6 +347,11 @@ func streamedReply(body io.Reader) (Reply, error) {
 		}
 		for _, choice := range chunk.Choices {
 			answer.WriteString(choice.Delta.Content)
+			if choice.Delta.Reasoning != "" {
+				reasoning.WriteString(choice.Delta.Reasoning)
+			} else if choice.Delta.ReasoningAlt != "" {
+				reasoning.WriteString(choice.Delta.ReasoningAlt)
+			}
 			if choice.FinishReason != "" {
 				finish, terminated = choice.FinishReason, true
 			}
@@ -346,17 +369,17 @@ func streamedReply(body io.Reader) (Reply, error) {
 	if !terminated {
 		return Reply{}, errors.New("the model's answer was cut off before it finished")
 	}
-	return finalReply(model, answer.String(), finish)
+	return finalReply(model, answer.String(), reasoning.String(), finish)
 }
 
 // finalReply is the one place a collected answer becomes a Reply, so the empty
 // check cannot be skipped by one of the two wire shapes.
-func finalReply(model, text, finish string) (Reply, error) {
+func finalReply(model, text, reasoning, finish string) (Reply, error) {
 	// An empty answer is a real outcome: the model stopped without saying
 	// anything. Reporting it as success would deliver a blank message, so the
 	// caller gets an explicit error it can turn into a retry or a visible failure.
 	if strings.TrimSpace(text) == "" {
-		return Reply{Model: model, StopReason: finish}, errors.New("the model returned an empty answer")
+		return Reply{Model: model, StopReason: finish, Reasoning: strings.TrimSpace(reasoning)}, errors.New("the model returned an empty answer")
 	}
-	return Reply{Text: text, Model: model, StopReason: finish}, nil
+	return Reply{Text: text, Model: model, StopReason: finish, Reasoning: strings.TrimSpace(reasoning)}, nil
 }

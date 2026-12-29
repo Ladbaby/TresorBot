@@ -227,3 +227,47 @@ func TestConversationDeletionRoundTrip(t *testing.T) {
 		t.Fatalf("empty key accepted: %d", rec.Code)
 	}
 }
+
+func TestCreateBotDefaultsToEnabled(t *testing.T) {
+	s, e := store.Open(filepath.Join(t.TempDir(), "bots.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	h := New(s, nil, Options{BindAddr: "127.0.0.1:11520"})
+	status := httptest.NewRecorder()
+	h.ServeHTTP(status, httptest.NewRequest("GET", "http://127.0.0.1:11520/api/auth/status", nil))
+	var auth struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if e = json.Unmarshal(status.Body.Bytes(), &auth); e != nil {
+		t.Fatal(e)
+	}
+	post := func(body string) store.Bot {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:11520/api/bots", bytes.NewBufferString(body))
+		req.Header.Set("Origin", "http://127.0.0.1:11520")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", auth.CSRF)
+		for _, c := range status.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatal(rec.Code, rec.Body.String())
+		}
+		var bot store.Bot
+		if e = json.Unmarshal(rec.Body.Bytes(), &bot); e != nil {
+			t.Fatal(e)
+		}
+		return bot
+	}
+	// A create that says nothing about enabled still yields a usable bot.
+	if bot := post(`{"alias":"bot/plain","name":"Plain"}`); !bot.Enabled {
+		t.Fatal("bot created without an enabled field was disabled")
+	}
+	// An explicit false is still honoured.
+	if bot := post(`{"alias":"bot/paused","name":"Paused","enabled":false}`); bot.Enabled {
+		t.Fatal("bot created with enabled:false was enabled")
+	}
+}

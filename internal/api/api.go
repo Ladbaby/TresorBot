@@ -446,9 +446,22 @@ func (a *API) bots(w http.ResponseWriter, r *http.Request, p []string) {
 			respond(w, v, e)
 			return
 		case "POST":
-			var b store.Bot
-			if !decode(w, r, &b) {
+			// omitting "enabled" means the new bot is usable straight away.
+			// Decoding into a plain store.Bot left it false, so a bot created by
+			// a client that sends only alias/name/instructions was born
+			// disabled -- and answered nothing until something else enabled it.
+			// A caller that wants a paused bot still says so explicitly.
+			var q struct {
+				store.Bot
+				Enabled *bool `json:"enabled"`
+			}
+			if !decode(w, r, &q) {
 				return
+			}
+			b := q.Bot
+			b.Enabled = true
+			if q.Enabled != nil {
+				b.Enabled = *q.Enabled
 			}
 			v, e := a.s.CreateBot(b)
 			respond(w, v, e)

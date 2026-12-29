@@ -170,11 +170,18 @@ func (l *localChat) answer(ctx context.Context, bot store.Bot, task store.Task) 
 	// already cancelled, and SettleLocal refuses to overwrite that -- so this is
 	// not an error, it is the expected race, and logging it would be noise on
 	// every stop.
-	l.settle(task, "completed", map[string]any{
+	result := map[string]any{
 		"text":     reply.Text,
 		"model":    reply.Model,
 		"provider": "Tresor",
-	})
+	}
+	// The model's own reasoning, when it emitted one, is stored with the turn so
+	// a client shows the real thinking instead of a placeholder. Absent when the
+	// model exposes none.
+	if strings.TrimSpace(reply.Reasoning) != "" {
+		result["reasoning"] = reply.Reasoning
+	}
+	l.settle(task, "completed", result)
 }
 
 func (l *localChat) settle(task store.Task, state string, result map[string]any) {
