@@ -60,7 +60,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 18
+const supportedSchema = 19
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -323,6 +323,20 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration 18: %w", err)
 		}
 		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(18)`); err != nil {
+			return err
+		}
+	}
+	if version < 19 {
+		// Appearance choices that are not pictures: the person's display name
+		// and built-in avatar, and each bot's built-in avatar, background kind
+		// and background opacity. Each entry is one key holding one value, with
+		// the server clock it was written at, so two devices that changed the
+		// same choice keep whichever was written last instead of overwriting
+		// each other's unrelated choices.
+		if _, err = tx.Exec(`CREATE TABLE appearance_preferences(key TEXT PRIMARY KEY,value TEXT NOT NULL,updated_ms INTEGER NOT NULL)`); err != nil {
+			return fmt.Errorf("migration 19: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(19)`); err != nil {
 			return err
 		}
 	}

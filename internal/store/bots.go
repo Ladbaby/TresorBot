@@ -292,6 +292,9 @@ func (s *Store) DeleteBot(id string) error {
 	if err = deleteBotAppearance(tx, id); err != nil {
 		return err
 	}
+	if err = deleteBotAppearancePreferences(tx, id); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 func (s *Store) ReplaceContacts(id string, contacts []Contact) error {

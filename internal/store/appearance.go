@@ -189,11 +189,20 @@ func (s *Store) DeleteAppearance(scope, ownerID, slot string) error {
 
 // ListAppearance returns every stored slot without its bytes, so a client can
 // see what exists in one request instead of probing each slot.
+//
+// Naming a bot returns the person's own slots plus that bot's, so one call
+// answers "what does this screen need to draw". Naming no bot returns every
+// slot: a client reconciling its whole cache has to see each bot's pictures
+// too, and asking once per bot would leave a bot whose id the client has not
+// learned yet invisible.
 func (s *Store) ListAppearance(botID string) ([]AppearanceAsset, error) {
-	// The person's own slots always appear alongside the requested bot's, if
-	// any, so one call answers "what does this screen need to draw".
-	rows, err := s.db.Query(`SELECT scope,owner_id,slot,content_type,size,digest,updated_at FROM appearance_assets WHERE scope=? OR (scope=? AND owner_id=?) ORDER BY scope,slot`,
-		AppearanceScopeOwner, AppearanceScopeBot, botID)
+	query := `SELECT scope,owner_id,slot,content_type,size,digest,updated_at FROM appearance_assets`
+	args := []any{}
+	if botID != "" {
+		query += ` WHERE scope=? OR (scope=? AND owner_id=?)`
+		args = append(args, AppearanceScopeOwner, AppearanceScopeBot, botID)
+	}
+	rows, err := s.db.Query(query+` ORDER BY scope,slot`, args...)
 	if err != nil {
 		return nil, err
 	}

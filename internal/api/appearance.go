@@ -9,6 +9,11 @@ package api
 // writes the image bytes to a slot and reads them back by URL; a slot holds one
 // image, so writing it again replaces what was there.
 //
+// Beside the pictures sit the look choices that are not pictures -- the display
+// name, the built-in avatar ids, the background kind and its opacity -- under
+// /api/appearance/preferences. They follow the same rule: Sun keeps them so
+// they travel between devices, and nothing about a bot's behaviour reads them.
+//
 // The routes sit under the owner-authenticated API like the rest of the
 // dashboard, which is what keeps a background picture from being readable by
 // anyone who can reach the port. The bytes are fetched by URL rather than
@@ -28,12 +33,17 @@ import (
 // appearanceRoute serves /api/appearance and everything under it:
 //
 //	GET    /api/appearance                          what exists
+//	GET    /api/appearance/preferences              the stored choices
+//	PUT    /api/appearance/preferences              store choices, merged
 //	GET    /api/appearance/{slot}                   the person's own picture
 //	PUT    /api/appearance/{slot}                   replace it with the request body
 //	DELETE /api/appearance/{slot}                   remove it
 //	GET    /api/appearance/bots/{bot}/{slot}        one bot's picture
 //	PUT    /api/appearance/bots/{bot}/{slot}        replace it
 //	DELETE /api/appearance/bots/{bot}/{slot}        remove it
+//
+// `preferences` is matched before the slot cases: it sits at the same depth as a
+// slot name, so the reserved word has to win over "treat the segment as a slot".
 func (a *API) appearanceRoute(w http.ResponseWriter, r *http.Request, parts []string) {
 	switch {
 	case len(parts) == 1:
@@ -52,6 +62,9 @@ func (a *API) appearanceRoute(w http.ResponseWriter, r *http.Request, parts []st
 		}
 		jsonOut(w, 200, map[string]any{"assets": out})
 		return
+	case len(parts) == 2 && parts[1] == appearancePreferencesPath:
+		a.appearancePreferences(w, r)
+		return
 	case len(parts) == 2:
 		a.appearanceSlot(w, r, store.AppearanceScopeOwner, "", parts[1])
 		return
@@ -60,6 +73,43 @@ func (a *API) appearanceRoute(w http.ResponseWriter, r *http.Request, parts []st
 		return
 	}
 	writeErr(w, 404, "not found")
+}
+
+// appearancePreferencesPath is the reserved segment under /api/appearance that
+// addresses the choices which are not pictures.
+const appearancePreferencesPath = "preferences"
+
+// appearancePreferences reads or writes the stored look choices.
+//
+// The request carries full keys (`owner.display_name`, `bot.<id>.avatar_id`)
+// and their values; Sun stamps the write with its own clock and answers with
+// everything stored, so a client merges against what Sun actually kept rather
+// than against what it hoped to write.
+func (a *API) appearancePreferences(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case "GET":
+		prefs, err := a.s.ListAppearancePreferences()
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		jsonOut(w, 200, map[string]any{"preferences": prefs})
+	case "PUT":
+		var body struct {
+			Preferences []store.AppearancePreference `json:"preferences"`
+		}
+		if !decode(w, r, &body) {
+			return
+		}
+		prefs, err := a.s.PutAppearancePreferences(body.Preferences)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		jsonOut(w, 200, map[string]any{"preferences": prefs})
+	default:
+		writeErr(w, 405, "method not allowed")
+	}
 }
 
 // appearanceView is how one stored picture describes itself to a client: what

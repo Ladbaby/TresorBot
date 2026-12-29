@@ -417,7 +417,7 @@ func errStatus(e error) int {
 	if errors.Is(e, store.ErrInvalid) || errors.Is(e, memory.ErrInvalid) {
 		return 400
 	}
-	if errors.Is(e, store.ErrAppearanceFormat) || errors.Is(e, store.ErrAppearanceSize) {
+	if errors.Is(e, store.ErrAppearanceFormat) || errors.Is(e, store.ErrAppearanceSize) || errors.Is(e, store.ErrAppearancePreference) {
 		return 400
 	}
 	return 500
