@@ -219,6 +219,8 @@ func (a *API) route(w http.ResponseWriter, r *http.Request) {
 		a.bots(w, r, parts)
 	case "tasks":
 		a.tasks(w, r, parts)
+	case "conversations":
+		a.conversationRoute(w, r, parts)
 	case "runners":
 		a.runners(w, r, parts)
 	case "memory":
@@ -598,6 +600,40 @@ func (a *API) tasks(w http.ResponseWriter, r *http.Request, p []string) {
 	}
 	writeErr(w, 404, "not found")
 }
+func (a *API) conversationRoute(w http.ResponseWriter, r *http.Request, p []string) {
+	// GET    /api/conversations/deleted   conversation keys the owner deleted
+	// DELETE /api/conversations/{key}     mark one deleted
+	//
+	// Sun has no owner-facing transcript store: a conversation is rebuilt from
+	// the task history, so deleting one records a tombstone the client
+	// subtracts from its sync rather than removing task rows.
+	switch {
+	case len(p) == 2 && p[1] == "deleted" && r.Method == "GET":
+		keys, e := a.s.DeletedConversations()
+		if e != nil {
+			respond(w, nil, e)
+			return
+		}
+		jsonOut(w, 200, map[string]any{"conversations": keys})
+	case len(p) == 2 && r.Method == "DELETE":
+		key := strings.TrimSpace(p[1])
+		if key == "" {
+			writeErr(w, 400, "conversation key is required")
+			return
+		}
+		if e := a.s.DeleteConversation(key); e != nil {
+			respond(w, nil, e)
+			return
+		}
+		if a.o.TasksChanged != nil {
+			a.o.TasksChanged()
+		}
+		jsonOut(w, 200, map[string]any{"ok": true, "conversation_key": store.NormalizeConversationKey(key)})
+	default:
+		writeErr(w, 405, "method not allowed")
+	}
+}
+
 func (a *API) runners(w http.ResponseWriter, r *http.Request, p []string) {
 	if len(p) == 1 && r.Method == "GET" {
 		v, e := a.s.ListRunners()

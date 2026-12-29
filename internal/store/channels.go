@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS channel_rounds(
   topic_id TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'queued',
   member_index INTEGER NOT NULL DEFAULT 0,
+  -- targets is the comma-separated list of member ids an @mention named. Empty
+  -- means nobody was named, so every member answers; a non-empty list means
+  -- only those members were asked.
+  targets TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -116,13 +120,17 @@ type ChannelMessage struct {
 }
 
 // ChannelRound is one fan-out: an owner message and the members' answers to it.
+//
+// Targets holds the member ids an @mention named. Empty means no one was
+// named and every member is asked; otherwise only those members answer.
 type ChannelRound struct {
-	ID          string `json:"id"`
-	TopicID     string `json:"topic_id"`
-	State       string `json:"state"`
-	MemberIndex int    `json:"member_index"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID          string   `json:"id"`
+	TopicID     string   `json:"topic_id"`
+	State       string   `json:"state"`
+	MemberIndex int      `json:"member_index"`
+	Targets     []string `json:"targets"`
+	CreatedAt   string   `json:"created_at"`
+	UpdatedAt   string   `json:"updated_at"`
 }
 
 const (
@@ -148,8 +156,16 @@ func validChannelText(name, description string) bool {
 // InitChannelSchema creates the channel-side tables. It is idempotent and safe
 // to call on every start, including on a database written by an older Sun.
 func (s *Store) InitChannelSchema() error {
-	_, err := s.db.Exec(channelSchemaV1)
-	return err
+	if _, err := s.db.Exec(channelSchemaV1); err != nil {
+		return err
+	}
+	// Databases written before rounds carried mention targets need the column
+	// added in place; SQLite has no ADD COLUMN IF NOT EXISTS, so a "duplicate
+	// column" failure is the already-migrated case.
+	if _, err := s.db.Exec(`ALTER TABLE channel_rounds ADD COLUMN targets TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column") {
+		return err
+	}
+	return nil
 }
 
 const channelColumns = `id,name,description,revision,created_at,updated_at`
@@ -570,25 +586,52 @@ func (s *Store) AppendChannelMessage(m ChannelMessage) (ChannelMessage, error) {
 
 // --- Rounds ---------------------------------------------------------------
 
-const channelRoundColumns = `id,topic_id,state,member_index,created_at,updated_at`
+const channelRoundColumns = `id,topic_id,state,member_index,targets,created_at,updated_at`
 
 func scanChannelRound(row scanner) (ChannelRound, error) {
 	var r ChannelRound
-	err := row.Scan(&r.ID, &r.TopicID, &r.State, &r.MemberIndex, &r.CreatedAt, &r.UpdatedAt)
+	var targets string
+	err := row.Scan(&r.ID, &r.TopicID, &r.State, &r.MemberIndex, &targets, &r.CreatedAt, &r.UpdatedAt)
 	if err == sql.ErrNoRows {
 		err = ErrNotFound
 	}
+	r.Targets = splitTargets(targets)
 	return r, err
 }
 
-// EnqueueRound records that a topic owes answers to its members.
-func (s *Store) EnqueueRound(topicID string) (ChannelRound, error) {
+func splitTargets(raw string) []string {
+	out := []string{}
+	for _, part := range strings.Split(raw, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func joinTargets(ids []string) string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return strings.Join(out, ",")
+}
+
+// EnqueueRound records that a topic owes answers to its members. A non-empty
+// targets list names the members an @mention asked, and only those answer.
+func (s *Store) EnqueueRound(topicID string, targets ...string) (ChannelRound, error) {
 	if topicID == "" {
 		return ChannelRound{}, ErrInvalid
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	r := ChannelRound{ID: uuid.NewString(), TopicID: topicID, State: "queued", CreatedAt: now, UpdatedAt: now}
-	_, err := s.db.Exec(`INSERT INTO channel_rounds(id,topic_id,state,member_index,created_at,updated_at) VALUES(?,?,?,?,?,?)`, r.ID, r.TopicID, r.State, r.MemberIndex, r.CreatedAt, r.UpdatedAt)
+	r := ChannelRound{ID: uuid.NewString(), TopicID: topicID, State: "queued", Targets: splitTargets(joinTargets(targets)), CreatedAt: now, UpdatedAt: now}
+	_, err := s.db.Exec(`INSERT INTO channel_rounds(id,topic_id,state,member_index,targets,created_at,updated_at) VALUES(?,?,?,?,?,?,?)`, r.ID, r.TopicID, r.State, r.MemberIndex, joinTargets(r.Targets), r.CreatedAt, r.UpdatedAt)
 	return r, err
 }
 

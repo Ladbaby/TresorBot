@@ -204,9 +204,21 @@ func (s *Service) runRound(round store.ChannelRound) {
 		}
 		names[id] = displayName(bot)
 	}
+	// An @mention narrows the round to the named members; with none, everyone
+	// answers. A target that is no longer on the roster is ignored rather than
+	// blocking the round: the roster can change between the message and the
+	// turn, and the room still owes an answer to whoever was actually asked.
+	targets := map[string]bool{}
+	for _, id := range round.Targets {
+		targets[id] = true
+	}
 	for i := round.MemberIndex; i < len(members); i++ {
 		if s.ctx.Err() != nil {
 			return
+		}
+		if len(targets) > 0 && !targets[members[i]] {
+			_ = s.store.SetRoundMemberIndex(round.ID, i+1)
+			continue
 		}
 		bot, err := s.store.GetBot(members[i])
 		if err != nil || !bot.Enabled || strings.TrimSpace(bot.Alias) == "" {

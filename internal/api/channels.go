@@ -274,7 +274,7 @@ func (a *API) channelTopicMessages(w http.ResponseWriter, r *http.Request, cid, 
 		if len(author) > store.MaxChannelNameBytes {
 			author = author[:store.MaxChannelNameBytes]
 		}
-		round, err := a.s.EnqueueRound(tid)
+		round, err := a.s.EnqueueRound(tid, channelMentionTargets(a.s, cid, text)...)
 		if err != nil {
 			respond(w, nil, err)
 			return
@@ -296,4 +296,90 @@ func (a *API) channelTopicMessages(w http.ResponseWriter, r *http.Request, cid, 
 	default:
 		writeErr(w, 405, "method not allowed")
 	}
+}
+
+// channelMentionTargets maps the @mentions in a message to member bot ids.
+//
+// A mention is an @token where the token is a member's alias (with or without
+// its "bot/" prefix) or its display name; the longest match wins so
+// "@Data Bot" does not resolve as "@Data". Matching is case-insensitive.
+// An empty result means nobody was named and the whole roster answers.
+func channelMentionTargets(s *store.Store, channelID, text string) []string {
+	if !strings.Contains(text, "@") {
+		return nil
+	}
+	channel, err := s.GetChannel(channelID)
+	if err != nil {
+		return nil
+	}
+	// Candidate spellings per member, longest first, so a longer alias is
+	// preferred over one of its prefixes.
+	type candidate struct {
+		spelling string
+		botID    string
+	}
+	candidates := make([]candidate, 0, len(channel.MemberIDs)*3)
+	for _, id := range channel.MemberIDs {
+		bot, err := s.GetBot(id)
+		if err != nil {
+			continue
+		}
+		spellings := []string{bot.Alias, strings.TrimPrefix(bot.Alias, "bot/"), bot.Name}
+		for _, spelling := range spellings {
+			spelling = strings.TrimSpace(spelling)
+			if spelling != "" {
+				candidates = append(candidates, candidate{spelling: spelling, botID: id})
+			}
+		}
+	}
+	lower := strings.ToLower(text)
+	matched := map[string]bool{}
+	order := []string{}
+	for i := 0; i < len(lower); i++ {
+		if lower[i] != '@' {
+			continue
+		}
+		rest := lower[i+1:]
+		best := ""
+		bestID := ""
+		for _, c := range candidates {
+			needle := strings.ToLower(c.spelling)
+			if !strings.HasPrefix(rest, needle) {
+				continue
+			}
+			// A mention ends at whitespace or punctuation; "@data" must not match
+			// the "data" of "@database".
+			after := rest[len(needle):]
+			if after != "" && !isMentionBoundary(after[0]) {
+				continue
+			}
+			if len(needle) > len(best) {
+				best = needle
+				bestID = c.botID
+			}
+		}
+		if bestID == "" {
+			continue
+		}
+		if !matched[bestID] {
+			matched[bestID] = true
+			order = append(order, bestID)
+		}
+		i += len(best)
+	}
+	return order
+}
+
+// isMentionBoundary reports whether the byte after a mention ends the token.
+// Anything that cannot continue an alias (whitespace, punctuation, or a
+// non-ASCII byte such as CJK punctuation) counts as the end of the mention.
+func isMentionBoundary(b byte) bool {
+	if b >= 0x80 {
+		return true
+	}
+	switch {
+	case b >= 'a' && b <= 'z', b >= 'A' && b <= 'Z', b >= '0' && b <= '9':
+		return false
+	}
+	return b != '_' && b != '-' && b != '/' && b != '@'
 }

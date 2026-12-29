@@ -175,3 +175,55 @@ func TestDashboardAssetsAreServed(t *testing.T) {
 		}
 	}
 }
+
+func TestConversationDeletionRoundTrip(t *testing.T) {
+	s, e := store.Open(filepath.Join(t.TempDir(), "conversations.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	h := New(s, nil, Options{BindAddr: "127.0.0.1:11520"})
+	status := httptest.NewRecorder()
+	h.ServeHTTP(status, httptest.NewRequest("GET", "http://127.0.0.1:11520/api/auth/status", nil))
+	var auth struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if e = json.Unmarshal(status.Body.Bytes(), &auth); e != nil {
+		t.Fatal(e)
+	}
+	send := func(method, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "http://127.0.0.1:11520"+path, nil)
+		req.Header.Set("Origin", "http://127.0.0.1:11520")
+		req.Header.Set("X-CSRF-Token", auth.CSRF)
+		for _, c := range status.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	// Nothing deleted yet.
+	rec := send("GET", "/api/conversations/deleted")
+	if rec.Code != 200 {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	rec = send("DELETE", "/api/conversations/abc123")
+	if rec.Code != 200 {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	rec = send("GET", "/api/conversations/deleted")
+	var list struct {
+		Conversations []string `json:"conversations"`
+	}
+	if e = json.Unmarshal(rec.Body.Bytes(), &list); e != nil {
+		t.Fatal(e)
+	}
+	want := store.NormalizeConversationKey("abc123")
+	if len(list.Conversations) != 1 || list.Conversations[0] != want {
+		t.Fatalf("expected the normalised key %s, got %v", want, list.Conversations)
+	}
+	// A deletion without a key is a client error, not a silent success.
+	if rec = send("DELETE", "/api/conversations/"); rec.Code != 400 {
+		t.Fatalf("empty key accepted: %d", rec.Code)
+	}
+}

@@ -60,7 +60,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 19
+const supportedSchema = 20
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -337,6 +337,21 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration 19: %w", err)
 		}
 		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(19)`); err != nil {
+			return err
+		}
+	}
+	if version < 20 {
+		// A conversation the owner deleted on a client. Sun rebuilds a
+		// transcript from the task history, so the deletion has to be recorded
+		// here too: without it the next sync would import the deleted
+		// transcript all over again. The deletion is keyed by the same value
+		// the sync groups tasks by (the task payload's conversation id) rather
+		// than by the conversation row, because the row is an internal identity
+		// the client never sees.
+		if _, err = tx.Exec(`CREATE TABLE deleted_conversations(conversation_key TEXT PRIMARY KEY, deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
+			return fmt.Errorf("migration 20: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(20)`); err != nil {
 			return err
 		}
 	}

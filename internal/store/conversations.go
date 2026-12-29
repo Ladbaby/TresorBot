@@ -100,6 +100,47 @@ func (s *Store) ResetConversation(botID, scope, sessionID string) error {
 	return err
 }
 
+// DeleteConversation records that the owner deleted a conversation from their
+// client.
+//
+// Sun has no owner-facing transcript store: a conversation is rebuilt from the
+// tasks that carried it, so a deletion has to leave a durable mark or the next
+// sync (on this device or another) would re-import the deleted messages. The
+// mark is keyed by the normalised conversation key — the SHA-256 of the
+// X-Tresorbot-Session-Id the client sent, which is also the value stored in the
+// task payload's session_id and therefore what a sync can match against.
+//
+// Deleting something that is already gone is a no-op rather than an error, so
+// two devices deleting the same conversation can race without either failing.
+func (s *Store) DeleteConversation(rawKey string) error {
+	key := NormalizeConversationKey(rawKey)
+	if key == "" || len(key) > maxConversationSessionID {
+		return ErrInvalid
+	}
+	_, err := s.db.Exec(`INSERT INTO deleted_conversations(conversation_key) VALUES(?) ON CONFLICT(conversation_key) DO UPDATE SET deleted_at=CURRENT_TIMESTAMP`, key)
+	return err
+}
+
+// DeletedConversations lists the conversation keys the owner has deleted,
+// newest first. A sync subtracts this set from the task history it imports,
+// which is what stops a deleted conversation from coming back.
+func (s *Store) DeletedConversations() ([]string, error) {
+	rows, err := s.db.Query(`SELECT conversation_key FROM deleted_conversations ORDER BY deleted_at DESC, conversation_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var key string
+		if err = rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out = append(out, key)
+	}
+	return out, rows.Err()
+}
+
 // CancelActiveTurn cancels the task a conversation is currently waiting on.
 //
 // Returns the cancelled task id, or "" when nothing was running. "Nothing to
