@@ -60,6 +60,11 @@ type Pool struct {
 	mu       sync.Mutex
 	settles  map[string]chan SettledParams
 	progress map[string]func(agent.Progress)
+	// thinking collects the model's own reasoning deltas for a running turn.
+	// Adapters emit them as thinking.delta; they are buffered here so the
+	// settled result can carry the chain of thought to the caller instead of
+	// dropping it on the floor.
+	thinking map[string]*strings.Builder
 	// live keys a running assignment to the host session serving it, so a steer
 	// can reach that session while Execute is still blocked on its settle.
 	live   map[string]liveSession
@@ -96,6 +101,7 @@ func NewPool(cfg PoolConfig) (*Pool, error) {
 		cfg:      cfg,
 		settles:  map[string]chan SettledParams{},
 		progress: map[string]func(agent.Progress){},
+		thinking: map[string]*strings.Builder{},
 		live:     map[string]liveSession{},
 	}
 	for i := 0; i < cfg.Hosts; i++ {
@@ -159,8 +165,22 @@ func (p *Pool) Reload(ctx context.Context, name string) ([]AdapterInfo, error) {
 }
 
 // onEvent forwards a canonical event to its turn's sink. Only the lifecycle
-// categories reach Earth's journal; assistant text stops here.
+// categories reach Earth's journal; assistant text stops here. The model's own
+// thinking is accumulated so the settled result can carry it back: a thinking
+// delta is not a lifecycle observation, but dropping it entirely would mean a
+// client never sees the real chain of thought behind an agent turn.
 func (p *Pool) onEvent(sessionID string, e Event) {
+	if e.Type == EventThinkingDelta {
+		if e.Text == "" {
+			return
+		}
+		p.mu.Lock()
+		if buf := p.thinking[sessionID]; buf != nil {
+			buf.WriteString(e.Text)
+		}
+		p.mu.Unlock()
+		return
+	}
 	p.mu.Lock()
 	sink := p.progress[sessionID]
 	p.mu.Unlock()
@@ -182,6 +202,10 @@ func (p *Pool) onSettled(settled SettledParams) {
 	ch := p.settles[settled.SessionID]
 	delete(p.settles, settled.SessionID)
 	delete(p.progress, settled.SessionID)
+	if buf := p.thinking[settled.SessionID]; buf != nil {
+		settled.Reasoning += buf.String()
+		delete(p.thinking, settled.SessionID)
+	}
 	p.mu.Unlock()
 	if ch != nil {
 		select {
@@ -224,11 +248,13 @@ func (p *Pool) Execute(ctx context.Context, req ExecuteRequest, progress func(ag
 	if progress != nil {
 		p.progress[sessionID] = progress
 	}
+	p.thinking[sessionID] = &strings.Builder{}
 	p.mu.Unlock()
 	defer func() {
 		p.mu.Lock()
 		delete(p.settles, sessionID)
 		delete(p.progress, sessionID)
+		delete(p.thinking, sessionID)
 		p.mu.Unlock()
 	}()
 
@@ -357,6 +383,9 @@ func settledToResult(s SettledParams, base agent.Result) agent.Result {
 	out.Error = s.Error
 	out.Model = s.Model
 	out.Provider = s.Provider
+	if s.Reasoning != "" {
+		out.Reasoning = s.Reasoning
+	}
 	if s.SessionRef != "" {
 		out.SessionRef = s.SessionRef
 	}

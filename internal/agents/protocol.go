@@ -273,6 +273,10 @@ type SettledParams struct {
 	Evidence   []string `json:"evidence,omitempty"`
 	// ResetAt is an RFC3339 instant when StopReason is usage_limit.
 	ResetAt string `json:"reset_at,omitempty"`
+	// Reasoning is the model's own chain of thought, when the adapter emitted
+	// one. An adapter may fill it directly or leave it empty and let the pool
+	// collect it from the thinking.delta events it streamed.
+	Reasoning string `json:"reasoning,omitempty"`
 }
 
 // LogParams is adapter diagnostics for Earth's log.

@@ -523,6 +523,7 @@ func (c *Client) launch(ctx context.Context, a contracts.Assign) error {
 			// Everything an operator needs must be named here.
 			terminal.Result, _ = json.Marshal(map[string]any{
 				"text":        result.Text,
+				"reasoning":   result.Reasoning,
 				"usage":       result.Usage,
 				"model":       result.Model,
 				"provider":    result.Provider,

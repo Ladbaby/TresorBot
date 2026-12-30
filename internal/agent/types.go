@@ -76,4 +76,8 @@ type Result struct {
 	Usage         *Usage   `json:"usage,omitempty"`
 	Model         string   `json:"model,omitempty"`
 	Provider      string   `json:"provider,omitempty"`
+	// Reasoning is the model's own chain of thought, when the agent exposed
+	// one. It travels back beside the answer so a client can show the real
+	// thinking instead of a placeholder.
+	Reasoning string `json:"reasoning,omitempty"`
 }

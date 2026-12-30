@@ -137,7 +137,7 @@ func (e *completingExecutor) Execute(ctx context.Context, a contracts.Assign, st
 	if err := started(123, a.AssignmentID); err != nil {
 		return agent.Result{}, err
 	}
-	return agent.Result{Text: "test result", Completed: true, ProcessExited: true}, nil
+	return agent.Result{Text: "test result", Reasoning: "test reasoning", Completed: true, ProcessExited: true}, nil
 }
 func TestOutboundRunnerDispatchesAndPersistsTerminalResult(t *testing.T) {
 	dir := t.TempDir()
@@ -216,11 +216,16 @@ func TestOutboundRunnerDispatchesAndPersistsTerminalResult(t *testing.T) {
 			}
 			// The adapter's stop reason and session reference have to survive to
 			// Sun: without them an operator cannot tell how a turn ended, and a
-			// resumed conversation looks like a fresh one.
-			for _, key := range []string{"stop_reason", "session_ref"} {
+			// resumed conversation looks like a fresh one. The model's reasoning
+			// must survive too, or the client's thinking block only ever holds a
+			// placeholder instead of the real chain of thought.
+			for _, key := range []string{"stop_reason", "session_ref", "reasoning"} {
 				if _, ok := result[key]; !ok {
 					t.Errorf("terminal result is missing %q: %s", key, string(got.Result))
 				}
+			}
+			if result["reasoning"] != "test reasoning" {
+				t.Errorf("terminal result carried %v for reasoning", result["reasoning"])
 			}
 			break
 		}
