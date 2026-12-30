@@ -166,21 +166,22 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 503, "lookup_unavailable")
 		return
 	}
-	var bot *store.Bot
-	for i := range bots {
-		if bots[i].Alias == input.Routing.RequestedModel {
-			if bot != nil {
-				fail(w, 409, "ambiguous_bot_alias")
-				return
-			}
-			bot = &bots[i]
-		}
+	bot, matches := store.MatchBotAlias(bots, input.Routing.RequestedModel)
+	if matches > 1 {
+		fail(w, 409, "ambiguous_bot_alias")
+		return
 	}
-	if bot == nil {
+	if matches == 0 {
 		if input.Execution != nil || r.URL.Path != "/integration/prepare" {
 			fail(w, 404, "bot_not_found")
 			return
 		}
+		// A model this Sun has no bot for is not an error: the rule may route
+		// plain models too, and those belong to the downstream. It is logged
+		// because a bot whose alias the client spelled differently arrives
+		// here and would otherwise answer with no tools and no memory, which is
+		// invisible from the outside.
+		log.Printf("bridge: no bot answers to %q; passing the request through", input.Routing.RequestedModel)
 		output(w, 200, map[string]any{"decision": map[string]string{"kind": "pass"}})
 		return
 	}
@@ -193,7 +194,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 403, "execution_unauthorized")
 			return
 		}
-		decision, err := s.o.Managed(input, *bot)
+		decision, err := s.o.Managed(input, bot)
 		if err != nil {
 			fail(w, 403, "execution_unauthorized")
 			return
@@ -234,7 +235,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/integration/prepare" {
 		// A conversation that elected a runtime runs on an Earth, so the whole
 		// request is handed to Sun as a task instead of being answered here.
-		if s.conversationPinned(*bot, input.Conversation) {
+		if s.conversationPinned(bot, input.Conversation) {
 			output(w, 200, map[string]any{"decision": map[string]any{"kind": "intercept", "service": "local", "operation": "invoke", "payload": input}})
 			return
 		}
@@ -244,7 +245,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 503, "integration_unavailable")
 			return
 		}
-		decision, derr := s.o.ChatDecision(*bot, input.BindingID, clientFormat, input.Conversation)
+		decision, derr := s.o.ChatDecision(bot, input.BindingID, clientFormat, input.Conversation)
 		if derr != nil {
 			fail(w, 503, "integration_unavailable")
 			return
@@ -256,11 +257,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// a direct chat is never replaced by a bot task's output. It is used only for
 	// a conversation that asked for an agent runtime, which is the one case where
 	// the answer genuinely has to come from a machine.
-	if !s.conversationPinned(*bot, input.Conversation) || s.o.Invoke == nil {
+	if !s.conversationPinned(bot, input.Conversation) || s.o.Invoke == nil {
 		fail(w, 409, "chat_intercept_retired")
 		return
 	}
-	s.o.Invoke(w, r, input, *bot)
+	s.o.Invoke(w, r, input, bot)
 }
 
 // conversationPinned reports whether a conversation elected an agent runtime.

@@ -184,3 +184,29 @@ func TestParseBoundsMessagesAndText(t *testing.T) {
 		t.Fatal("expected message bound rejection")
 	}
 }
+
+func TestParseMatchesAliasWithOrWithoutBotPrefix(t *testing.T) {
+	// A bot alias is free-form: the model name a client sends and the alias Sun
+	// resolved can differ only by the optional `bot/` prefix. Both spellings
+	// identify the same bot, so the body is accepted rather than refused.
+	for _, tc := range []struct{ model, requested string }{
+		{"murasame", "murasame"},
+		{"murasame", "bot/murasame"},
+		{"bot/murasame", "murasame"},
+	} {
+		raw := json.RawMessage(`{"model":"` + tc.model + `","messages":[{"role":"user","content":"hi"}]}`)
+		if _, err := Parse(raw, tc.requested); err != nil {
+			t.Fatalf("model %q requested %q: %v", tc.model, tc.requested, err)
+		}
+	}
+	// A genuinely different model is still a mismatch: the prefix is the only
+	// difference tolerated.
+	raw := json.RawMessage(`{"model":"other","messages":[{"role":"user","content":"hi"}]}`)
+	if _, err := Parse(raw, "murasame"); err == nil {
+		t.Fatal("unrelated model accepted")
+	}
+	raw = json.RawMessage(`{"model":"bot/other","messages":[{"role":"user","content":"hi"}]}`)
+	if _, err := Parse(raw, "murasame"); err == nil {
+		t.Fatal("unrelated prefixed model accepted")
+	}
+}

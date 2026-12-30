@@ -209,6 +209,74 @@ func (s *Store) GetBot(id string) (Bot, error) {
 func (s *Store) BotByAlias(alias string) (Bot, error) {
 	return scanBot(s.db.QueryRow(`SELECT `+botColumns+` FROM bots WHERE alias=? AND deleted=0`, alias))
 }
+
+// AliasMatches reports whether a requested model name identifies the bot whose
+// alias is alias.
+//
+// A bot alias is free-form: an operator picks any string, with or without the
+// conventional `bot/` prefix. The gateway routes whatever name the client asked
+// for, so Sun can be handed either spelling -- the alias as stored, or the same
+// name with the prefix added or dropped. Comparing with the prefix normalised is
+// what keeps such a bot matching instead of falling through to the raw model
+// with no instructions, tools or memory.
+func AliasMatches(alias, model string) bool {
+	if alias == "" || model == "" {
+		return false
+	}
+	if alias == model {
+		return true
+	}
+	return strings.TrimPrefix(alias, "bot/") == strings.TrimPrefix(model, "bot/")
+}
+
+// MatchBotAlias returns the bot a requested model name identifies, and how many
+// bots answered to it. More than one is ambiguous: a store that holds both
+// `bot/x` and `x` cannot tell which one the client meant.
+//
+// An exact match wins over a prefix-normalised one, so a store that genuinely
+// holds both spellings still resolves unambiguously when the client used a
+// stored alias verbatim.
+func MatchBotAlias(bots []Bot, requested string) (Bot, int) {
+	if requested == "" {
+		return Bot{}, 0
+	}
+	var exact, loose Bot
+	exactCount, looseCount := 0, 0
+	for _, b := range bots {
+		if b.Alias == "" {
+			continue
+		}
+		if b.Alias == requested {
+			exact, exactCount = b, exactCount+1
+			continue
+		}
+		if AliasMatches(b.Alias, requested) {
+			loose, looseCount = b, looseCount+1
+		}
+	}
+	if exactCount > 0 {
+		return exact, exactCount
+	}
+	return loose, looseCount
+}
+
+// BotByAliasOrSpelling resolves a bot from the model name a client requested,
+// accepting the alias as stored or with the `bot/` prefix added or dropped.
+// ErrConflict means two bots answer to the name.
+func (s *Store) BotByAliasOrSpelling(requested string) (Bot, error) {
+	bots, err := s.ListBots()
+	if err != nil {
+		return Bot{}, err
+	}
+	bot, count := MatchBotAlias(bots, requested)
+	switch {
+	case count == 0:
+		return Bot{}, ErrNotFound
+	case count > 1:
+		return Bot{}, ErrConflict
+	}
+	return bot, nil
+}
 func (s *Store) ListBots() ([]Bot, error) {
 	rows, err := s.db.Query(`SELECT ` + botColumns + ` FROM bots WHERE deleted=0 ORDER BY alias`)
 	if err != nil {

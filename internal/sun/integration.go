@@ -151,7 +151,10 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 			ex := request.Execution
 			// No execution authority to verify. Identify the bot from the alias the
 			// gateway routed on, so tool effects land in the right bot's memory.
-			bot, e := a.store.BotByAlias(ex.AliasID)
+			// The gateway forwards whichever spelling the client requested, which
+			// may differ from the stored alias by the optional `bot/` prefix, so
+			// resolution normalises that instead of demanding the exact string.
+			bot, e := a.store.BotByAliasOrSpelling(ex.AliasID)
 			if e != nil {
 				failure(403, "bot_not_found")
 				return
@@ -161,7 +164,7 @@ func (a *Application) integration(c config.Config) (*gateway.Registry, *bridge.S
 			// authority. A gateway-registered turn carries a real assignment and
 			// keeps its authority check.
 			directChat := ex.AssignmentID == "chat"
-			scope := bottools.Scope{ExecutionID: ex.ExecutionID, AssignmentID: ex.AssignmentID, BotID: bot.ID, Alias: ex.AliasID, Service: ex.Service, Epoch: ex.Epoch, DirectChat: directChat,
+			scope := bottools.Scope{ExecutionID: ex.ExecutionID, AssignmentID: ex.AssignmentID, BotID: bot.ID, Alias: bot.Alias, Service: ex.Service, Epoch: ex.Epoch, DirectChat: directChat,
 				// The client's conversation, forwarded by Tresor. Empty means this
 				// call belongs to no identifiable conversation, and a tool that
 				// needs one says so rather than acting on the whole bot. Normalised

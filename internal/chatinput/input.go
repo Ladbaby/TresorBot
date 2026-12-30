@@ -102,6 +102,23 @@ func (m *Message) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// sameAlias reports whether two spellings of a bot alias name the same bot.
+//
+// An alias is free-form and the conventional `bot/` prefix is optional, so the
+// body the client sent and the alias Sun resolved may differ only in that
+// prefix: `murasame` and `bot/murasame` are the same bot. Every other difference
+// is still a mismatch, because a request naming a different model must not be
+// silently answered by this bot.
+func sameAlias(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	return strings.TrimPrefix(a, "bot/") == strings.TrimPrefix(b, "bot/")
+}
+
 // Parse accepts only bounded, native OpenAI Chat requests. Text and image
 // content are supported; client-provided tools and opaque provider state are not.
 // Reasoning a client echoes back is accepted as text and kept out of the prompt.
@@ -140,8 +157,8 @@ func Parse(raw json.RawMessage, requestedAlias string) (Input, error) {
 	if len(wire.Model) == 0 || len(wire.Messages) == 0 {
 		return in, fmt.Errorf("%w: model and messages are required", ErrInvalidInput)
 	}
-	if err := json.Unmarshal(wire.Model, &in.Model); err != nil || in.Model == "" || in.Model != requestedAlias {
-		return Input{}, fmt.Errorf("%w: model must exactly match requested alias", ErrInvalidInput)
+	if err := json.Unmarshal(wire.Model, &in.Model); err != nil || in.Model == "" || !sameAlias(in.Model, requestedAlias) {
+		return Input{}, fmt.Errorf("%w: model must match the requested alias", ErrInvalidInput)
 	}
 	if len(wire.Stream) != 0 {
 		if bytes.Equal(wire.Stream, []byte("null")) {

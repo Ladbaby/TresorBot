@@ -668,3 +668,51 @@ func TestDeleteConversationFencesItsBranch(t *testing.T) {
 		t.Fatalf("tombstone session = %q", tombstones[0].Session)
 	}
 }
+
+func TestMatchBotAliasToleratesOptionalBotPrefix(t *testing.T) {
+	s := openTest(t)
+	bare, err := s.CreateBot(Bot{Alias: "murasame", Name: "Murasame", Enabled: true})
+	must(t, err)
+	prefixed, err := s.CreateBot(Bot{Alias: "bot/personal", Name: "Personal", Enabled: true})
+	must(t, err)
+
+	// Either spelling resolves the bot, so a gateway that forwards the other one
+	// still reaches it instead of passing the request through with no tools.
+	for _, requested := range []string{"murasame", "bot/murasame"} {
+		got, err := s.BotByAliasOrSpelling(requested)
+		must(t, err)
+		if got.ID != bare.ID {
+			t.Fatalf("requested %q resolved %q, want murasame", requested, got.Alias)
+		}
+	}
+	for _, requested := range []string{"bot/personal", "personal"} {
+		got, err := s.BotByAliasOrSpelling(requested)
+		must(t, err)
+		if got.ID != prefixed.ID {
+			t.Fatalf("requested %q resolved %q, want bot/personal", requested, got.Alias)
+		}
+	}
+	if _, err = s.BotByAliasOrSpelling("helper"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unknown model: %v", err)
+	}
+}
+
+func TestMatchBotAliasPrefersExactAndReportsAmbiguity(t *testing.T) {
+	bots := []Bot{{ID: "1", Alias: "bot/x"}, {ID: "2", Alias: "x"}}
+	got, count := MatchBotAlias(bots, "bot/x")
+	if count != 1 || got.ID != "1" {
+		t.Fatalf("exact spelling: %+v count=%d", got, count)
+	}
+	got, count = MatchBotAlias(bots, "x")
+	if count != 1 || got.ID != "2" {
+		t.Fatalf("bare spelling: %+v count=%d", got, count)
+	}
+	// Two bots can only both match when neither is the requested spelling.
+	loose := []Bot{{ID: "1", Alias: "bot/x"}, {ID: "2", Alias: "bot/x2"}}
+	if _, count = MatchBotAlias(loose, "x"); count != 1 {
+		t.Fatalf("expected one match, got %d", count)
+	}
+	if _, count = MatchBotAlias([]Bot{{ID: "1", Alias: "bot/x"}, {ID: "2", Alias: "x"}}, ""); count != 0 {
+		t.Fatalf("empty request matched %d bots", count)
+	}
+}
