@@ -60,7 +60,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 20
+const supportedSchema = 21
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -346,12 +346,65 @@ func (s *Store) migrate() error {
 		// here too: without it the next sync would import the deleted
 		// transcript all over again. The deletion is keyed by the same value
 		// the sync groups tasks by (the task payload's conversation id) rather
-		// than by the conversation row, because the row is an internal identity
-		// the client never sees.
+		// than by the conversation id stored in the tasks, because that id is
+		// the sync's own identity.
 		if _, err = tx.Exec(`CREATE TABLE deleted_conversations(conversation_key TEXT PRIMARY KEY, deleted_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`); err != nil {
 			return fmt.Errorf("migration 20: %w", err)
 		}
 		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(20)`); err != nil {
+			return err
+		}
+	}
+	if version < 21 {
+		// The deletion is a git-style branch delete: the fence records the
+		// task-queue position at the moment of deletion, so a sync drops the
+		// history at or before it and keeps a turn admitted later. An existing
+		// tombstone starts at position 0, which covers the whole conversation
+		// exactly as it did before.
+		if _, err = tx.Exec(`ALTER TABLE deleted_conversations ADD COLUMN position INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("migration 21: %w", err)
+		}
+		// Tombstones written before the fence existed were keyed by whatever
+		// string the client sent (its hashed session id), not by the
+		// conversation identity a sync groups tasks by, so a sync could never
+		// match them and a deleted transcript came back. Fold them onto the
+		// conversation row they name.
+		type regraft struct{ from, to string }
+		var regrafts []regraft
+		rows, err := tx.Query(`SELECT d.conversation_key, c.id FROM deleted_conversations d JOIN conversations c ON c.session_id=d.conversation_key OR c.id=d.conversation_key`)
+		if err != nil {
+			return fmt.Errorf("migration 21: %w", err)
+		}
+		for rows.Next() {
+			var r regraft
+			if err = rows.Scan(&r.from, &r.to); err != nil {
+				rows.Close()
+				return fmt.Errorf("migration 21: %w", err)
+			}
+			if r.from != r.to {
+				regrafts = append(regrafts, r)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return fmt.Errorf("migration 21: %w", err)
+		}
+		for _, r := range regrafts {
+			if _, err = tx.Exec(`INSERT OR IGNORE INTO deleted_conversations(conversation_key,deleted_at,position) SELECT ?,deleted_at,position FROM deleted_conversations WHERE conversation_key=?`, r.to, r.from); err != nil {
+				return fmt.Errorf("migration 21: %w", err)
+			}
+			if _, err = tx.Exec(`DELETE FROM deleted_conversations WHERE conversation_key=?`, r.from); err != nil {
+				return fmt.Errorf("migration 21: %w", err)
+			}
+		}
+		// Fence the pre-existing tombstones at their conversation's current tip,
+		// so they keep covering the history they were meant to delete while a
+		// turn admitted from now on revives the conversation.
+		if _, err = tx.Exec(`UPDATE deleted_conversations SET position=COALESCE((SELECT o.position FROM conversations c JOIN task_order o ON o.task_id=c.task_id WHERE c.id=deleted_conversations.conversation_key),0) WHERE position=0`); err != nil {
+			return fmt.Errorf("migration 21: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(21)`); err != nil {
 			return err
 		}
 	}

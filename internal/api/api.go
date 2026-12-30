@@ -622,26 +622,34 @@ func (a *API) conversationRoute(w http.ResponseWriter, r *http.Request, p []stri
 	// subtracts from its sync rather than removing task rows.
 	switch {
 	case len(p) == 2 && p[1] == "deleted" && r.Method == "GET":
-		keys, e := a.s.DeletedConversations()
+		tombstones, e := a.s.ConversationTombstones()
 		if e != nil {
 			respond(w, nil, e)
 			return
 		}
-		jsonOut(w, 200, map[string]any{"conversations": keys})
+		keys := make([]string, 0, len(tombstones))
+		for _, t := range tombstones {
+			keys = append(keys, t.Key)
+		}
+		// `conversations` is the flat key list an older client reads; `entries`
+		// carries the fence so a sync knows how much of a conversation's
+		// history the deletion covers.
+		jsonOut(w, 200, map[string]any{"conversations": keys, "entries": tombstones})
 	case len(p) == 2 && r.Method == "DELETE":
 		key := strings.TrimSpace(p[1])
 		if key == "" {
 			writeErr(w, 400, "conversation key is required")
 			return
 		}
-		if e := a.s.DeleteConversation(key); e != nil {
+		stored, e := a.s.DeleteConversationKey(key)
+		if e != nil {
 			respond(w, nil, e)
 			return
 		}
 		if a.o.TasksChanged != nil {
 			a.o.TasksChanged()
 		}
-		jsonOut(w, 200, map[string]any{"ok": true, "conversation_key": store.NormalizeConversationKey(key)})
+		jsonOut(w, 200, map[string]any{"ok": true, "conversation_key": stored})
 	default:
 		writeErr(w, 405, "method not allowed")
 	}

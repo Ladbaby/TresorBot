@@ -100,45 +100,114 @@ func (s *Store) ResetConversation(botID, scope, sessionID string) error {
 	return err
 }
 
+// ConversationTombstone marks a conversation the owner deleted.
+//
+// It works like deleting a branch in git: Position is the task-queue position
+// at the moment of deletion. Every task at or before that position belongs to
+// the deleted branch and stays gone; a task admitted later (position above the
+// fence) is a new commit and revives the conversation. Comparing positions
+// rather than wall-clock times keeps two devices with skewed clocks in
+// agreement, because task admission is already a single total order.
+//
+// A conversation has two identities a client may sync by: the conversation id
+// in the task payload and the hashed session id the client chatted under. Both
+// are reported so either grouping matches.
+type ConversationTombstone struct {
+	Key       string `json:"key"`
+	Session   string `json:"session_id,omitempty"`
+	Position  int64  `json:"position"`
+	DeletedAt string `json:"deleted_at,omitempty"`
+}
+
+// conversationKeyFor resolves a client-supplied key to the conversation row.
+//
+// A client names a conversation two ways: by the conversation id the task
+// payload carries (how a synced conversation is listed), or by the hashed
+// session id it chatted under (how a conversation that only exists locally is
+// named). Either resolves to the row, whose id is the identity a sync groups
+// tasks by, so the tombstone is stored under that id and every device's sync
+// recognises it.
+func (s *Store) conversationKeyFor(raw string) (key, session string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	var id, sessionID string
+	err := s.db.QueryRow(`SELECT id, session_id FROM conversations WHERE id=? LIMIT 1`, trimmed).Scan(&id, &sessionID)
+	if err == sql.ErrNoRows {
+		err = s.db.QueryRow(`SELECT id, session_id FROM conversations WHERE session_id=? ORDER BY rowid DESC LIMIT 1`, NormalizeConversationKey(trimmed)).Scan(&id, &sessionID)
+	}
+	if err != nil {
+		return NormalizeConversationKey(trimmed), ""
+	}
+	return id, sessionID
+}
+
 // DeleteConversation records that the owner deleted a conversation from their
 // client.
 //
 // Sun has no owner-facing transcript store: a conversation is rebuilt from the
 // tasks that carried it, so a deletion has to leave a durable mark or the next
 // sync (on this device or another) would re-import the deleted messages. The
-// mark is keyed by the normalised conversation key — the SHA-256 of the
-// X-Tresorbot-Session-Id the client sent, which is also the value stored in the
-// task payload's session_id and therefore what a sync can match against.
+// mark records the admission position at the moment of deletion, so the
+// transcript is not brought back by the next sync of the very same tasks.
 //
 // Deleting something that is already gone is a no-op rather than an error, so
 // two devices deleting the same conversation can race without either failing.
 func (s *Store) DeleteConversation(rawKey string) error {
-	key := NormalizeConversationKey(rawKey)
-	if key == "" || len(key) > maxConversationSessionID {
-		return ErrInvalid
-	}
-	_, err := s.db.Exec(`INSERT INTO deleted_conversations(conversation_key) VALUES(?) ON CONFLICT(conversation_key) DO UPDATE SET deleted_at=CURRENT_TIMESTAMP`, key)
+	_, err := s.DeleteConversationKey(rawKey)
 	return err
 }
 
-// DeletedConversations lists the conversation keys the owner has deleted,
-// newest first. A sync subtracts this set from the task history it imports,
-// which is what stops a deleted conversation from coming back.
-func (s *Store) DeletedConversations() ([]string, error) {
-	rows, err := s.db.Query(`SELECT conversation_key FROM deleted_conversations ORDER BY deleted_at DESC, conversation_key`)
+// DeleteConversationKey records the deletion and reports the identity Sun
+// stored it under, which is the conversation id a sync groups tasks by.
+func (s *Store) DeleteConversationKey(rawKey string) (string, error) {
+	key, _ := s.conversationKeyFor(rawKey)
+	if key == "" || len(key) > maxConversationSessionID {
+		return "", ErrInvalid
+	}
+	var position int64
+	if err := s.db.QueryRow(`SELECT COALESCE(MAX(position),0) FROM task_order`).Scan(&position); err != nil {
+		return "", err
+	}
+	if _, err := s.db.Exec(`INSERT INTO deleted_conversations(conversation_key,position) VALUES(?,?) ON CONFLICT(conversation_key) DO UPDATE SET deleted_at=CURRENT_TIMESTAMP, position=MAX(deleted_conversations.position,excluded.position)`, key, position); err != nil {
+		return "", err
+	}
+	return key, nil
+}
+
+// ConversationTombstones lists the conversations the owner deleted, newest
+// first. A sync uses the fence to subtract exactly the deleted history from
+// the task list it imports.
+func (s *Store) ConversationTombstones() ([]ConversationTombstone, error) {
+	rows, err := s.db.Query(`SELECT d.conversation_key, COALESCE(c.session_id,''), d.position, d.deleted_at FROM deleted_conversations d LEFT JOIN conversations c ON c.id=d.conversation_key ORDER BY d.deleted_at DESC, d.conversation_key`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []string{}
+	out := []ConversationTombstone{}
 	for rows.Next() {
-		var key string
-		if err = rows.Scan(&key); err != nil {
+		var t ConversationTombstone
+		if err = rows.Scan(&t.Key, &t.Session, &t.Position, &t.DeletedAt); err != nil {
 			return nil, err
 		}
-		out = append(out, key)
+		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// DeletedConversations lists the keys of the deleted conversations, newest
+// first.
+func (s *Store) DeletedConversations() ([]string, error) {
+	tombstones, err := s.ConversationTombstones()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(tombstones))
+	for _, t := range tombstones {
+		out = append(out, t.Key)
+	}
+	return out, nil
 }
 
 // CancelActiveTurn cancels the task a conversation is currently waiting on.

@@ -628,3 +628,43 @@ func TestMigrationAndForeignKeys(t *testing.T) {
 		t.Fatal("future schema accepted")
 	}
 }
+
+func TestDeleteConversationFencesItsBranch(t *testing.T) {
+	s := openTest(t)
+	bot := botTest(t, s, "helper")
+	firstInput := []byte(`{"chat":{"model":"helper","messages":[{"role":"user","content":"hi"}],"stream":false}}`)
+	secondInput := []byte(`{"chat":{"model":"helper","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello"},{"role":"user","content":"again"}],"stream":false}}`)
+
+	first, admitted, err := s.AdmitConversationTask(bot.ID, "test", "", "client-session", firstInput)
+	must(t, err)
+	if !admitted {
+		t.Fatal("first turn not admitted")
+	}
+	// Settle the turn so the conversation accepts a second one.
+	if _, err = s.db.Exec(`UPDATE tasks SET state='completed', result='{"text":"hello"}' WHERE id=?`, first.ID); err != nil {
+		t.Fatal(err)
+	}
+	second, _, err := s.AdmitConversationTask(bot.ID, "test", "", "client-session", secondInput)
+	must(t, err)
+	var conversationID string
+	must(t, s.db.QueryRow(`SELECT json_extract(input,'$.conversation_id') FROM tasks WHERE id=?`, second.ID).Scan(&conversationID))
+
+	// Deleting by the hashed session id resolves to the conversation id a sync
+	// groups tasks by, and fences the branch at the tip around at the time.
+	key, err := s.DeleteConversationKey(NormalizeConversationKey("client-session"))
+	must(t, err)
+	if key != conversationID {
+		t.Fatalf("tombstone keyed %q, want conversation id %q", key, conversationID)
+	}
+	tombstones, err := s.ConversationTombstones()
+	must(t, err)
+	if len(tombstones) != 1 {
+		t.Fatalf("want 1 tombstone, got %+v", tombstones)
+	}
+	if tombstones[0].Position != second.QueueOrder {
+		t.Fatalf("fence = %d, want branch tip %d", tombstones[0].Position, second.QueueOrder)
+	}
+	if tombstones[0].Session != NormalizeConversationKey("client-session") {
+		t.Fatalf("tombstone session = %q", tombstones[0].Session)
+	}
+}
