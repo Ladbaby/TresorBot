@@ -629,6 +629,90 @@ func TestMigrationAndForeignKeys(t *testing.T) {
 	}
 }
 
+func TestRecordConversationTurnIsHistoryWithoutAnExecution(t *testing.T) {
+	s := openTest(t)
+	bot := botTest(t, s, "helper")
+	input := []byte(`{"chat":{"model":"helper","messages":[{"role":"user","content":"hi"}],"stream":false}}`)
+	result := []byte(`{"text":"hello there","reasoning":"thought","model":"helper","provider":"Tresor"}`)
+
+	// A reported turn is history at once: no queue slot, no runner, no events.
+	first, err := s.RecordConversationTurn(bot.ID, "client-session", input, result)
+	must(t, err)
+	if first.State != "completed" {
+		t.Fatalf("state = %q, want completed", first.State)
+	}
+	if !isChatTurn(first.Input) {
+		t.Fatal("reported turn is not a chat task")
+	}
+	var events int
+	must(t, s.db.QueryRow(`SELECT COUNT(*) FROM owner_events WHERE task_id=? AND kind='progress'`, first.ID).Scan(&events))
+	if events != 0 {
+		t.Fatalf("reported turn wrote %d progress events", events)
+	}
+	var conversationID, sessionID string
+	must(t, s.db.QueryRow(`SELECT json_extract(input,'$.conversation_id'),json_extract(input,'$.session_id') FROM tasks WHERE id=?`, first.ID).Scan(&conversationID, &sessionID))
+	if conversationID == "" || sessionID != NormalizeConversationKey("client-session") {
+		t.Fatalf("conversation=%q session=%q", conversationID, sessionID)
+	}
+
+	// The same words again are a new turn, not a conflict: a regeneration or
+	// a truncated branch re-sent must be accepted.
+	second, err := s.RecordConversationTurn(bot.ID, "client-session",
+		[]byte(`{"chat":{"model":"helper","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"hello there"},{"role":"user","content":"hi"}],"stream":false}}`),
+		result)
+	must(t, err)
+	if second.ID == first.ID || second.State != "completed" {
+		t.Fatalf("second turn id=%q state=%q", second.ID, second.State)
+	}
+	var secondConversation string
+	must(t, s.db.QueryRow(`SELECT json_extract(input,'$.conversation_id') FROM tasks WHERE id=?`, second.ID).Scan(&secondConversation))
+	if secondConversation != conversationID {
+		t.Fatalf("second turn opened conversation %q, want %q", secondConversation, conversationID)
+	}
+
+	// Both turns are in the owner's chat listing: a sync sees the conversation.
+	tasks, err := s.ListTasks(bot.ID, 50, 0)
+	must(t, err)
+	seen := 0
+	for _, task := range tasks {
+		if task.ID == first.ID || task.ID == second.ID {
+			seen++
+		}
+	}
+	if seen != 2 {
+		t.Fatalf("listed %d of 2 reported turns", seen)
+	}
+
+	// Reporting under the conversation id itself continues the same branch,
+	// not a second one.
+	third, err := s.RecordConversationTurn(bot.ID, conversationID, input, result)
+	must(t, err)
+	var thirdConversation string
+	must(t, s.db.QueryRow(`SELECT json_extract(input,'$.conversation_id') FROM tasks WHERE id=?`, third.ID).Scan(&thirdConversation))
+	if thirdConversation != conversationID {
+		t.Fatalf("third turn opened conversation %q, want %q", thirdConversation, conversationID)
+	}
+	// ...and it did not take the single active slot, so the bot can still run.
+	var active int
+	must(t, s.db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE bot_id=? AND state IN('dispatching','running','waiting_child','cancelling','needs_attention')`, bot.ID).Scan(&active))
+	if active != 0 {
+		t.Fatalf("reported turns occupy %d active slots", active)
+	}
+}
+
+func TestRecordConversationTurnRejectsNonChatInput(t *testing.T) {
+	s := openTest(t)
+	bot := botTest(t, s, "helper")
+	if _, err := s.RecordConversationTurn(bot.ID, "client-session",
+		[]byte(`{"text":"not a chat"}`), []byte(`{"text":"x"}`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("non-chat input: %v", err)
+	}
+	if _, err := s.RecordConversationTurn(bot.ID, "client-session",
+		[]byte(`{"chat":{"messages":[{"role":"user","content":"hi"}]}}`), []byte(`not json`)); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid result: %v", err)
+	}
+}
+
 func TestDeleteConversationFencesItsBranch(t *testing.T) {
 	s := openTest(t)
 	bot := botTest(t, s, "helper")

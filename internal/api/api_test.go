@@ -176,6 +176,66 @@ func TestDashboardAssetsAreServed(t *testing.T) {
 	}
 }
 
+func TestConversationTurnReportRoundTrip(t *testing.T) {
+	s, e := store.Open(filepath.Join(t.TempDir(), "turns.db"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer s.Close()
+	bot, e := s.CreateBot(store.Bot{Alias: "helper", Name: "Helper", Enabled: true, Adapter: "pi", Workspace: "workspace", Instructions: "original"})
+	if e != nil {
+		t.Fatal(e)
+	}
+	h := New(s, nil, Options{BindAddr: "127.0.0.1:11520"})
+	status := httptest.NewRecorder()
+	h.ServeHTTP(status, httptest.NewRequest("GET", "http://127.0.0.1:11520/api/auth/status", nil))
+	var auth struct {
+		CSRF string `json:"csrf_token"`
+	}
+	if e = json.Unmarshal(status.Body.Bytes(), &auth); e != nil {
+		t.Fatal(e)
+	}
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest("POST", "http://127.0.0.1:11520"+path, bytes.NewBufferString(body))
+		req.Header.Set("Origin", "http://127.0.0.1:11520")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", auth.CSRF)
+		for _, c := range status.Result().Cookies() {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	body := `{"bot_id":"` + bot.ID + `","turn":{"chat":{"model":"helper","messages":[{"role":"user","content":"hi"}]}},"result":{"text":"hello","reasoning":"why","model":"helper"}}`
+	rec := post("/api/conversations/client-key/turns", body)
+	if rec.Code != 200 {
+		t.Fatalf("report failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		OK   bool   `json:"ok"`
+		Task string `json:"task_id"`
+	}
+	if e = json.Unmarshal(rec.Body.Bytes(), &out); e != nil || !out.OK || out.Task == "" {
+		t.Fatalf("unexpected reply: %s (%v)", rec.Body.String(), e)
+	}
+	// The turn is in the owner's task list and carries the reply's reasoning.
+	task, e := s.GetTask(out.Task)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if task.State != "completed" || string(task.Result) == "" {
+		t.Fatalf("recorded turn: state=%q result=%s", task.State, task.Result)
+	}
+	var result map[string]any
+	if e = json.Unmarshal(task.Result, &result); e != nil || result["text"] != "hello" || result["reasoning"] != "why" {
+		t.Fatalf("stored result lost fields: %s", task.Result)
+	}
+	if rec = post("/api/conversations/client-key/turns", `{"bot_id":"","turn":{},"result":{"text":"x"}}`); rec.Code != 400 {
+		t.Fatalf("missing bot accepted: %d", rec.Code)
+	}
+}
+
 func TestConversationDeletionRoundTrip(t *testing.T) {
 	s, e := store.Open(filepath.Join(t.TempDir(), "conversations.db"))
 	if e != nil {

@@ -614,8 +614,9 @@ func (a *API) tasks(w http.ResponseWriter, r *http.Request, p []string) {
 	writeErr(w, 404, "not found")
 }
 func (a *API) conversationRoute(w http.ResponseWriter, r *http.Request, p []string) {
-	// GET    /api/conversations/deleted   conversation keys the owner deleted
-	// DELETE /api/conversations/{key}     mark one deleted
+	// GET    /api/conversations/deleted       conversation keys the owner deleted
+	// DELETE /api/conversations/{key}         mark one deleted
+	// POST   /api/conversations/{key}/turns   record a turn Sun did not run
 	//
 	// Sun has no owner-facing transcript store: a conversation is rebuilt from
 	// the task history, so deleting one records a tombstone the client
@@ -635,6 +636,8 @@ func (a *API) conversationRoute(w http.ResponseWriter, r *http.Request, p []stri
 		// carries the fence so a sync knows how much of a conversation's
 		// history the deletion covers.
 		jsonOut(w, 200, map[string]any{"conversations": keys, "entries": tombstones})
+	case len(p) == 3 && p[2] == "turns" && r.Method == "POST":
+		a.recordConversationTurn(w, r, p[1])
 	case len(p) == 2 && r.Method == "DELETE":
 		key := strings.TrimSpace(p[1])
 		if key == "" {
@@ -653,6 +656,69 @@ func (a *API) conversationRoute(w http.ResponseWriter, r *http.Request, p []stri
 	default:
 		writeErr(w, 405, "method not allowed")
 	}
+}
+
+// recordConversationTurn stores a finished exchange the client obtained outside
+// Sun's queue: the client asked a bot directly and now reports what was said,
+// so the conversation exists in the owner's history and syncs to other devices.
+//
+// The request body is the same chat payload a bridge turn uses -- the whole
+// transcript plus the reply -- so the resulting task is indistinguishable from
+// one Sun ran, apart from never having had a runner.
+func (a *API) recordConversationTurn(w http.ResponseWriter, r *http.Request, rawKey string) {
+	key := strings.TrimSpace(rawKey)
+	if key == "" {
+		writeErr(w, 400, "conversation key is required")
+		return
+	}
+	var body struct {
+		BotID  string          `json:"bot_id"`
+		Key    string          `json:"key"`
+		Turn   json.RawMessage `json:"turn"`
+		Result map[string]any  `json:"result"`
+	}
+	if !decode(w, r, &body) {
+		return
+	}
+	if body.BotID == "" {
+		writeErr(w, 400, "bot_id is required")
+		return
+	}
+	if len(body.Turn) == 0 {
+		writeErr(w, 400, "turn is required")
+		return
+	}
+	// The key in the URL is what identifies the conversation; a body key is
+	// accepted only as a fallback when the path carried none.
+	if body.Key != "" {
+		key = body.Key
+	}
+	// Result is assembled from the fields the chat transcript reads, so a
+	// client cannot spoof a state or a task id into the stored answer.
+	result := map[string]any{}
+	for _, field := range []string{"text", "reasoning", "model", "provider", "stop_reason"} {
+		if v, ok := body.Result[field]; ok {
+			result[field] = v
+		}
+	}
+	if len(result) == 0 {
+		writeErr(w, 400, "result is required")
+		return
+	}
+	rawResult, err := json.Marshal(result)
+	if err != nil {
+		writeErr(w, 400, "invalid result")
+		return
+	}
+	task, err := a.s.RecordConversationTurn(body.BotID, key, body.Turn, rawResult)
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	if a.o.TasksChanged != nil {
+		a.o.TasksChanged()
+	}
+	jsonOut(w, 200, map[string]any{"ok": true, "task_id": task.ID, "conversation_key": key})
 }
 
 func (a *API) runners(w http.ResponseWriter, r *http.Request, p []string) {

@@ -527,6 +527,123 @@ func requestHash(botID string, canonical []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// RecordConversationTurn appends a finished chat turn to the record.
+//
+// Sun's own turns are admitted before they run and settled afterwards, because
+// the queue is what gives them an execution. A turn the client already had
+// answered elsewhere (a direct-chat reply that reached it without passing
+// through Sun) has no execution to settle: it is history the moment it arrives.
+// Insisting on AdmitConversationTask here would be wrong twice over -- its
+// idempotency key refuses the same words twice (a retry, a regeneration, a
+// truncated branch re-sent), and a queued turn would wait for a worker that is
+// never going to pick it up.
+//
+// So the row is written already completed, straight into the task that a chat
+// listing reads, along with the conversation pointer that makes it the newest
+// turn of that conversation. It never takes the active slot (a completed task
+// is not in the one_bot_slot predicate), never dispatches, and never writes
+// task_events: there was no runner and no assignment.
+func (s *Store) RecordConversationTurn(botID, key string, input, result []byte) (Task, error) {
+	if botID == "" || strings.TrimSpace(key) == "" || len(key) > maxConversationSessionID || !utf8.ValidString(key) || strings.TrimSpace(key) != key || strings.ContainsAny(key, "\r\n\x00") {
+		return Task{}, ErrInvalid
+	}
+	canonical, err := canonicalJSON(input)
+	if err != nil {
+		return Task{}, err
+	}
+	if !isChatTurn(canonical) {
+		return Task{}, ErrInvalid
+	}
+	canonicalResult, err := canonicalJSON(result)
+	if err != nil {
+		return Task{}, err
+	}
+	b, err := scanBot(s.db.QueryRow(`SELECT `+botColumns+` FROM bots WHERE id=? AND deleted=0`, botID))
+	if err != nil {
+		return Task{}, err
+	}
+	if !b.Enabled {
+		return Task{}, ErrDisabled
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Task{}, err
+	}
+	defer tx.Rollback()
+	conversationID, storedSession, err := conversationIDFor(tx, botID, key, canonical)
+	if err != nil {
+		return Task{}, err
+	}
+	// Sun owns the grouping keys, not the client: they are written here for the
+	// same reason AdmitConversationTask writes them, so every turn of one
+	// conversation names the same branch and a sync cannot split it.
+	var payload map[string]json.RawMessage
+	if err = json.Unmarshal(canonical, &payload); err != nil || payload == nil {
+		return Task{}, ErrInvalid
+	}
+	payload["session_id"], _ = json.Marshal(storedSession)
+	payload["conversation_id"], _ = json.Marshal(conversationID)
+	if canonical, err = json.Marshal(payload); err != nil {
+		return Task{}, err
+	}
+	task := Task{ID: uuid.NewString(), BotID: botID, State: "completed", Input: canonical, Snapshot: snapshot(b), Result: canonicalResult}
+	if _, err = tx.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state,result) VALUES(?,?,?,?,?,?)`, task.ID, task.BotID, task.Input, task.Snapshot, task.State, task.Result); err != nil {
+		return Task{}, err
+	}
+	if _, err = tx.Exec(`UPDATE conversations SET last_input=?,task_id=? WHERE id=?`, canonical, task.ID, conversationID); err != nil {
+		return Task{}, err
+	}
+	task, err = getTask(tx, task.ID)
+	if err != nil {
+		return Task{}, err
+	}
+	return task, tx.Commit()
+}
+
+// conversationIDFor finds the conversation row a reported turn belongs to, or
+// opens one, and reports the session id that names it.
+//
+// Identity is matched loosely on purpose: a client may know the conversation by
+// its row id, by the session id it was opened under, or by the hash Sun echoed
+// back to it, and any of those name the same history. The lookup deliberately
+// spans every scope, because a scope is only a binding id and the two paths a
+// turn can arrive through do not share one -- keying on scope would split one
+// conversation into two branches.
+func conversationIDFor(tx *sql.Tx, botID, key string, canonical []byte) (string, string, error) {
+	// The key is checked against the row id before anything is normalised: a
+	// conversation row id is a uuid, and hashing it would name a different
+	// branch than the one the client is continuing.
+	var id, session string
+	err := tx.QueryRow(`SELECT id, session_id FROM conversations WHERE bot_id=? AND id=? LIMIT 1`, botID, key).Scan(&id, &session)
+	if err == nil {
+		return id, session, updateConversationInput(tx, id, canonical)
+	}
+	if err != sql.ErrNoRows {
+		return "", "", err
+	}
+	hashed := NormalizeConversationKey(key)
+	err = tx.QueryRow(`SELECT id, session_id FROM conversations WHERE bot_id=? AND session_id=? ORDER BY rowid DESC LIMIT 1`, botID, hashed).Scan(&id, &session)
+	if err == nil {
+		return id, session, updateConversationInput(tx, id, canonical)
+	}
+	if err != sql.ErrNoRows {
+		return "", "", err
+	}
+	id = uuid.NewString()
+	_, err = tx.Exec(`INSERT INTO conversations(id,bot_id,scope,session_id,last_input) VALUES(?,?,?,?,?)`, id, botID, reportedConversationScope, hashed, canonical)
+	return id, hashed, err
+}
+
+// reportedConversationScope marks a conversation row that exists only because a
+// client reported turns Sun did not run. The scope is never matched on lookup
+// and never used for admission: it is a label for where the row came from.
+const reportedConversationScope = "reported"
+
+func updateConversationInput(tx *sql.Tx, conversationID string, canonical []byte) error {
+	_, err := tx.Exec(`UPDATE conversations SET last_input=? WHERE id=?`, canonical, conversationID)
+	return err
+}
+
 // userTurns are the messages a client's own words produced, in order.
 //
 // They are the part of a transcript a client cannot invent or forget: a client
