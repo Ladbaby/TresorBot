@@ -99,6 +99,13 @@ func (s *Store) RetryTask(id string) (Task, error) {
 	if !terminal(t.State) {
 		return Task{}, ErrConflict
 	}
+	// A room's turn retries as a room's turn: admitting it without the room would
+	// drop a group chat's answer into the owner's own task list, which is the
+	// confusion the room column exists to prevent.
+	if t.Room != "" {
+		n, _, e := s.AdmitRoomTask(t.BotID, t.Room, "", t.Input)
+		return n, e
+	}
 	n, _, e := s.AdmitTask(t.BotID, "owner", "", t.Input)
 	return n, e
 }

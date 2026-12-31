@@ -21,7 +21,11 @@ func (t Task) MarshalJSON() ([]byte, error) {
 		ParentID        string          `json:"parent_id"`
 		RootID          string          `json:"root_id"`
 		QueueOrder      int64           `json:"queue_order"`
-		UpdatedAt       string          `json:"updated_at,omitempty"`
-		AcknowledgedAt  string          `json:"acknowledged_at,omitempty"`
-	}{t.ID, t.BotID, t.BotName, t.Summary, t.State, json.RawMessage(t.Input), json.RawMessage(t.Snapshot), json.RawMessage(t.Result), t.AssignmentID, t.Epoch, t.CancelRequested, t.ParentID, t.RootID, t.QueueOrder, t.UpdatedAt, t.AcknowledgedAt})
+		// Room is omitted for ordinary work: a room's turns are not listed here
+		// at all, so the field only appears when a client asks for one task
+		// directly and needs to know it was a group chat's.
+		Room           string `json:"room,omitempty"`
+		UpdatedAt      string `json:"updated_at,omitempty"`
+		AcknowledgedAt string `json:"acknowledged_at,omitempty"`
+	}{t.ID, t.BotID, t.BotName, t.Summary, t.State, json.RawMessage(t.Input), json.RawMessage(t.Snapshot), json.RawMessage(t.Result), t.AssignmentID, t.Epoch, t.CancelRequested, t.ParentID, t.RootID, t.QueueOrder, t.Room, t.UpdatedAt, t.AcknowledgedAt})
 }

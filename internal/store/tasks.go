@@ -6,10 +6,17 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 
 	"github.com/google/uuid"
 	"tresorbot/internal/contracts"
 )
+
+// RoomScopePrefix is what a room's identity looks like in the idempotency
+// ledger and in tasks.room: `channel:<channel id>:<topic id>`. Keeping the
+// prefix as a constant is what lets the migration, the admission guard and the
+// listing agree on which turns belong to a room.
+const RoomScopePrefix = "channel:"
 
 type Task struct {
 	ID, BotID, State        string
@@ -22,6 +29,11 @@ type Task struct {
 	// TargetRunnerID optionally pins where the task runs (SendToEarth). Empty
 	// means the bot's configured default runner decides, as before.
 	TargetRunnerID string
+	// Room names the shared room a turn belongs to — a group-chat topic. A room
+	// turn is not a turn of any one owner-and-bot conversation, so the owner's
+	// task listing leaves it out; the room's own endpoints are where it is read.
+	// Empty for everything else.
+	Room string
 	// Async marks delegated work the sender does not wait for. It is not a column:
 	// the fact lives in the dependency ledger, and this field is filled in on read
 	// so callers can tell a fire-and-forget child from one being waited on.
@@ -70,6 +82,28 @@ func canonicalJSON(b []byte) ([]byte, error) {
 	return json.Marshal(v)
 }
 func (s *Store) AdmitTask(botID, scope, key string, input []byte) (Task, bool, error) {
+	return s.admitTask(botID, scope, key, input, "")
+}
+
+// AdmitRoomTask admits one turn of a shared room — a group-chat topic, where
+// the transcript belongs to the room and every member bot reads the same
+// messages.
+//
+// It is AdmitTask with one fact added to the row: which room. Without it a
+// group turn is indistinguishable from a direct chat turn, and a client that
+// rebuilds conversations from listed tasks imports each group answer as a
+// private conversation with whichever bot answered.
+//
+// [room] doubles as the idempotency scope, so re-admitting a turn (a retried
+// round, a restarted runner) still resolves to the task it created.
+func (s *Store) AdmitRoomTask(botID, room, key string, input []byte) (Task, bool, error) {
+	if !strings.HasPrefix(room, RoomScopePrefix) {
+		return Task{}, false, ErrInvalid
+	}
+	return s.admitTask(botID, room, key, input, room)
+}
+
+func (s *Store) admitTask(botID, scope, key string, input []byte, room string) (Task, bool, error) {
 	canonical, err := canonicalJSON(input)
 	if err != nil {
 		return Task{}, false, err
@@ -105,8 +139,8 @@ func (s *Store) AdmitTask(botID, scope, key string, input []byte) (Task, bool, e
 	if !b.Enabled {
 		return Task{}, false, ErrDisabled
 	}
-	t := Task{ID: uuid.NewString(), BotID: botID, State: "queued", Input: canonical, Snapshot: snapshot(b)}
-	if _, err = tx.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state) VALUES(?,?,?,?,?)`, t.ID, t.BotID, t.Input, t.Snapshot, t.State); err != nil {
+	t := Task{ID: uuid.NewString(), BotID: botID, State: "queued", Input: canonical, Snapshot: snapshot(b), Room: room}
+	if _, err = tx.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state,room) VALUES(?,?,?,?,?,?)`, t.ID, t.BotID, t.Input, t.Snapshot, t.State, room); err != nil {
 		return t, false, err
 	}
 	if key != "" {
@@ -125,8 +159,8 @@ type querier interface{ QueryRow(string, ...any) *sql.Row }
 
 func getTask(q querier, id string) (Task, error) {
 	var t Task
-	err := q.QueryRow(`SELECT id,bot_id,state,input,snapshot,result,COALESCE(current_assignment,''),epoch,cancel_requested,COALESCE(target_runner_id,''),
-		COALESCE((SELECT async FROM task_dependencies d WHERE d.child_id=tasks.id),0) FROM tasks WHERE id=?`, id).Scan(&t.ID, &t.BotID, &t.State, &t.Input, &t.Snapshot, &t.Result, &t.AssignmentID, &t.Epoch, &t.CancelRequested, &t.TargetRunnerID, &t.Async)
+	err := q.QueryRow(`SELECT id,bot_id,state,input,snapshot,result,COALESCE(current_assignment,''),epoch,cancel_requested,COALESCE(target_runner_id,''),COALESCE(room,''),
+		COALESCE((SELECT async FROM task_dependencies d WHERE d.child_id=tasks.id),0) FROM tasks WHERE id=?`, id).Scan(&t.ID, &t.BotID, &t.State, &t.Input, &t.Snapshot, &t.Result, &t.AssignmentID, &t.Epoch, &t.CancelRequested, &t.TargetRunnerID, &t.Room, &t.Async)
 	if err == sql.ErrNoRows {
 		err = ErrNotFound
 	}

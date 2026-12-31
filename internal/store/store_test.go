@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -944,5 +945,166 @@ func TestFailStaleRoundsRejectsANonPositiveWindow(t *testing.T) {
 	}
 	if err := s.FailStaleRoundsOlderThan(-1); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("negative window accepted: %v", err)
+	}
+}
+
+func TestRoomTurnsAreNotOwnerTasks(t *testing.T) {
+	fixture, s := openChannelTest(t)
+	topic, err := s.CreateTopic(fixture.channel.ID, "General")
+	must(t, err)
+	room := RoomScopePrefix + fixture.channel.ID + ":" + topic.ID
+
+	chat := []byte(`{"chat":{"model":"bot/reader","messages":[{"role":"user","content":"what do you think?"}]}}`)
+	round, err := s.EnqueueRound(topic.ID)
+	must(t, err)
+	// A member's answer to a group message: room work, admitted idempotently
+	// under the round so a retried round does not answer twice.
+	member, _, err := s.AdmitRoomTask(fixture.reader.ID, room, round.ID+":"+fixture.reader.ID, chat)
+	must(t, err)
+	private, _, err := s.AdmitTask(fixture.reader.ID, "owner", "", chat)
+	must(t, err)
+
+	// The owner's listing is the list a client rebuilds one-to-one conversations
+	// from. A room's answer must not be in it — it is a line of a group transcript
+	// that has its own endpoints.
+	tasks, err := s.ListTasks(fixture.reader.ID, 50, 0)
+	must(t, err)
+	if len(tasks) != 1 || tasks[0].ID != private.ID {
+		t.Fatalf("owner listing carried room work: %+v", tasks)
+	}
+	if tasks[0].Room != "" {
+		t.Fatalf("a private turn reported a room: %q", tasks[0].Room)
+	}
+
+	// The room does have its own listing, which is what its transcript reads.
+	turns, err := s.ListTasksFiltered(TaskFilter{Room: room, BotID: fixture.reader.ID})
+	must(t, err)
+	if len(turns) != 1 || turns[0].ID != member.ID {
+		t.Fatalf("room listing missed the member's turn: %+v", turns)
+	}
+	if turns[0].Room != room {
+		t.Fatalf("room turn reads as %q", turns[0].Room)
+	}
+
+	// Attention is the owner's to-do list; a stalled round is read in the room.
+	attention, err := s.ListTasksFiltered(TaskFilter{BotID: fixture.reader.ID, States: AttentionStates})
+	must(t, err)
+	for _, task := range attention {
+		if task.ID == member.ID {
+			t.Fatalf("a room turn asked for the owner's attention: %+v", task)
+		}
+	}
+
+	// A retry of a room turn is still a room turn. Admitting it without the room
+	// would drop a group answer into the owner's own work.
+	if _, err = s.db.Exec(`UPDATE tasks SET state='completed', result='{"text":"the first member answers"}' WHERE id=?`, member.ID); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := s.RetryTask(member.ID)
+	must(t, err)
+	if retried.ID == member.ID {
+		t.Fatal("a room turn retried in place")
+	}
+	if retried.Room != room {
+		t.Fatalf("room turn retried as %q", retried.Room)
+	}
+	tasks, err = s.ListTasks(fixture.reader.ID, 50, 0)
+	must(t, err)
+	for _, task := range tasks {
+		if task.ID == retried.ID {
+			t.Fatalf("the retry leaked into the owner listing: %+v", task)
+		}
+	}
+
+	// A room identity that is not a room is a mistake worth refusing: the prefix
+	// is the one spelling of a room, and a typo would hide work from every
+	// listing at once.
+	if _, _, err = s.AdmitRoomTask(fixture.reader.ID, "not-a-room", "k", chat); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("a room outside the room namespace accepted: %v", err)
+	}
+}
+
+func TestRoomColumnNamesRoomTurnsAdmittedBeforeItExisted(t *testing.T) {
+	// Group-chat answers were recorded under `channel:<id>:<topic>` in the
+	// idempotency ledger and nowhere else, so the ledger is the only trace they
+	// left. Without naming them, an upgrade leaves every room answer from before
+	// it sitting in the owner's task list, and every client re-imports them.
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	s, err := Open(dbPath)
+	must(t, err)
+	must(t, s.Close())
+
+	db, err := sql.Open("sqlite", dbPath)
+	must(t, err)
+	defer db.Close()
+	if _, err = db.Exec(`DELETE FROM schema_migrations WHERE version=22`); err != nil {
+		t.Fatal(err)
+	}
+	// Undo migration 22 by hand, index included: SQLite refuses to drop a
+	// column an index still names.
+	if _, err = db.Exec(`DROP INDEX IF EXISTS tasks_room`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`ALTER TABLE tasks DROP COLUMN room`); err != nil {
+		t.Fatal(err)
+	}
+	botID := uuid.NewString()
+	if _, err = db.Exec(`INSERT INTO bots(id,alias,name,adapter,enabled,revision,max_concurrency,shared_write,instructions,workspace,runner_id,deleted) VALUES(?,?,?,?,?,?,?,?,?,?,?,0)`,
+		botID, "bot/legacy", "Legacy", "pi", true, 1, 1, false, "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	legacy, answer := uuid.NewString(), uuid.NewString()
+	chat := `{"chat":{"model":"bot/legacy","messages":[{"role":"user","content":"group question"}]}}`
+	if _, err = db.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state) VALUES(?,?,?,?, 'completed')`,
+		legacy, botID, chat, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO request_keys VALUES(?,?,?,?)`,
+		"channel:room-1:topic-1", "round-1:"+botID, "hash", legacy); err != nil {
+		t.Fatal(err)
+	}
+	// A room turn that is not a chat turn at all (a cron tick inside a room)
+	// still belongs to the room, so backfill must key off the ledger, not the
+	// payload shape.
+	if _, err = db.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state) VALUES(?,?,?,?, 'completed')`,
+		answer, botID, `{"prompt":"tick"}`, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO request_keys VALUES(?,?,?,?)`,
+		"channel:room-1:topic-1", "round-2:"+botID, "hash2", answer); err != nil {
+		t.Fatal(err)
+	}
+	// Owner work has a scope too, and must stay owner work.
+	own := uuid.NewString()
+	if _, err = db.Exec(`INSERT INTO tasks(id,bot_id,input,snapshot,state) VALUES(?,?,?,?, 'completed')`,
+		own, botID, chat, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`INSERT INTO request_keys VALUES(?,?,?,?)`, "owner", "own-key", "hash3", own); err != nil {
+		t.Fatal(err)
+	}
+
+	// Re-opening the database runs migration 22 over the rows the old build left.
+	upgraded, err := Open(dbPath)
+	must(t, err)
+	defer upgraded.Close()
+
+	room := "channel:room-1:topic-1"
+	for _, id := range []string{legacy, answer} {
+		task, err := upgraded.GetTask(id)
+		must(t, err)
+		if task.Room != room {
+			t.Fatalf("task %s admitted before the upgrade reads as room %q", id, task.Room)
+		}
+	}
+	task, err := upgraded.GetTask(own)
+	must(t, err)
+	if task.Room != "" {
+		t.Fatalf("owner work was backfilled into room %q", task.Room)
+	}
+	tasks, err := upgraded.ListTasks(botID, 50, 0)
+	must(t, err)
+	if len(tasks) != 1 || tasks[0].ID != own {
+		t.Fatalf("the owner listing still carries room history: %+v", tasks)
 	}
 }

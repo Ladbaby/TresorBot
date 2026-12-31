@@ -60,7 +60,7 @@ func (s *Store) Ping() error  { return s.db.Ping() }
 // supportedSchema is the newest migration this binary knows. A database from a
 // newer build is refused rather than silently half-read, and this constant must be
 // raised with every new migration or the daemon will not start on its own schema.
-const supportedSchema = 21
+const supportedSchema = 22
 
 func (s *Store) migrate() error {
 	tx, err := s.db.Begin()
@@ -405,6 +405,36 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration 21: %w", err)
 		}
 		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(21)`); err != nil {
+			return err
+		}
+	}
+	if version < 22 {
+		// A group-chat turn is work inside a room, not a turn of one
+		// owner-and-bot conversation. AdmitTask recorded which room in its
+		// idempotency scope (`channel:<id>:<topic>`) and nowhere else, so the task
+		// looked exactly like a direct chat turn: every group answer was listed as
+		// a task, and a client that rebuilds transcripts from listed tasks imported
+		// each one as a private conversation with that bot.
+		//
+		// The room becomes a column the listing can exclude. Backfilling from the
+		// idempotency ledger names every room turn already admitted, which is also
+		// the only trace the older ones left.
+		//
+		// COALESCE is not decoration: almost every task has no `channel:` ledger
+		// row, the subquery then reads as NULL, and assigning NULL to a NOT NULL
+		// column fails the whole migration — the daemon would refuse to open its
+		// own database. A room's scope is unique per turn, so LIMIT 1 only keeps
+		// the backfill deterministic should a room ever be re-keyed.
+		if _, err = tx.Exec(`ALTER TABLE tasks ADD COLUMN room TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("migration 22: %w", err)
+		}
+		if _, err = tx.Exec(`UPDATE tasks SET room=COALESCE((SELECT k.scope FROM request_keys k WHERE k.task_id=tasks.id AND k.scope LIKE 'channel:%' ORDER BY k.scope LIMIT 1),'')`); err != nil {
+			return fmt.Errorf("migration 22: %w", err)
+		}
+		if _, err = tx.Exec(`CREATE INDEX tasks_room ON tasks(room) WHERE room<>''`); err != nil {
+			return fmt.Errorf("migration 22: %w", err)
+		}
+		if _, err = tx.Exec(`INSERT INTO schema_migrations VALUES(22)`); err != nil {
 			return err
 		}
 	}

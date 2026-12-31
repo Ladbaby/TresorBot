@@ -17,6 +17,11 @@ type TaskFilter struct {
 	States []string
 	Limit  int
 	Offset int
+	// Room asks for one room's turns instead of the owner's own work: the
+	// group-chat transcript for `channel:<id>:<topic>`. Empty -- the ordinary
+	// listing -- excludes room turns entirely, because a room's answers are read
+	// through the room and are not conversations between the owner and one bot.
+	Room string
 }
 
 // ListTasksFiltered returns real work items (never the synthetic direct-chat
@@ -30,9 +35,30 @@ func (s *Store) ListTasksFiltered(f TaskFilter) ([]Task, error) {
 	if limit < 1 || limit > 500 || f.Offset < 0 {
 		return nil, ErrInvalid
 	}
+	// A room's turns are a group chat's history, read through the room: they are
+	// not owner work, and a dismissed round is still part of what the room said.
+	if f.Room != "" {
+		args := []any{f.Room}
+		query := `SELECT id FROM tasks WHERE room=?`
+		if f.BotID != "" {
+			query += ` AND bot_id=?`
+			args = append(args, f.BotID)
+		}
+		if len(f.States) > 0 {
+			query += ` AND state IN(?` + strings.Repeat(`,?`, len(f.States)-1) + `)`
+			for _, st := range f.States {
+				args = append(args, st)
+			}
+		}
+		query += ` ORDER BY rowid DESC LIMIT ? OFFSET ?`
+		return s.collectTasks(query, append(args, limit, f.Offset))
+	}
 	// direct_parent rows are bookkeeping for a conversation, not owner-visible
-	// work; they carry no request text and no reply.
-	query := `SELECT id FROM tasks WHERE direct_parent=0`
+	// work; they carry no request text and no reply. Room turns are left out for
+	// the same reason: a group chat has its own transcript and its own endpoints,
+	// and importing its answers as one-to-one conversations is not what a task
+	// listing is for.
+	query := `SELECT id FROM tasks WHERE direct_parent=0 AND room=''`
 	// Dismissed work is deliberately hidden; acknowledged work still shows
 	// because an interruption may have left changes behind.
 	if len(f.States) > 0 {
@@ -56,7 +82,15 @@ func (s *Store) ListTasksFiltered(f TaskFilter) ([]Task, error) {
 	}
 	query += ` LIMIT ? OFFSET ?`
 	args = append(args, limit, f.Offset)
+	return s.collectTasks(query, args)
+}
 
+// collectTasks runs an id listing and reads every row it names.
+//
+// The ids are collected before any row is read on purpose: reading a task needs
+// a connection, and a live result set holds the only one the pool has, so
+// querying per row inside the loop deadlocks.
+func (s *Store) collectTasks(query string, args []any) ([]Task, error) {
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err

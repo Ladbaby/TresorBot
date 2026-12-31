@@ -314,12 +314,17 @@ func (s *Service) answer(round store.ChannelRound, channel store.Channel, topic 
 		s.recordReply(topic.ID, round.ID, bot, "", "this bot's turn could not be prepared: "+err.Error())
 		return
 	}
-	// AdmitTask, not AdmitConversationTask: a topic is a shared room, not one
-	// per-bot conversation, so there is no per-bot transcript to validate a
-	// prefix against. The task still gets the bot's snapshot (instructions,
-	// adapter, runner), which an Earth uses, and Sun's local chat worker answers
-	// it exactly as it answers any other chat turn.
-	task, _, err := s.store.AdmitTask(bot.ID, "channel:"+channel.ID+":"+topic.ID, round.ID+":"+bot.ID, body)
+	// AdmitRoomTask, not AdmitTask or AdmitConversationTask: a topic is a shared
+	// room, so there is no per-bot transcript to validate a prefix against, and
+	// the turn is not a turn of any one owner-and-bot conversation. Admitting it
+	// as an ordinary task made it indistinguishable from a direct chat turn, and
+	// a client that rebuilds transcripts from the task list imported every group
+	// answer as a private conversation with the bot that wrote it.
+	//
+	// The task still gets the bot's snapshot (instructions, adapter, runner),
+	// which an Earth uses, and Sun's local chat worker answers it exactly as it
+	// answers any other chat turn.
+	task, _, err := s.store.AdmitRoomTask(bot.ID, channelRoom(channel.ID, topic.ID), round.ID+":"+bot.ID, body)
 	if err != nil {
 		s.recordReply(topic.ID, round.ID, bot, "", "could not start this bot's turn: "+err.Error())
 		return
@@ -435,6 +440,13 @@ func (s *Service) history(topicID string) ([]store.ChannelMessage, error) {
 		return nil, err
 	}
 	return all, nil
+}
+
+// channelRoom names the room a topic's turns belong to, in the same shape the
+// store's room column and idempotency scope use. One place spells it so the
+// migration's backfill, the admission guard and the listing cannot drift.
+func channelRoom(channelID, topicID string) string {
+	return store.RoomScopePrefix + channelID + ":" + topicID
 }
 
 func displayName(bot store.Bot) string {
