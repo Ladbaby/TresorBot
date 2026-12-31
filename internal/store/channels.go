@@ -303,13 +303,19 @@ func replaceChannelMembers(tx *sql.Tx, channelID string, botIDs []string) error 
 		clean = append(clean, id)
 	}
 	for _, botID := range clean {
-		var one int
-		err := tx.QueryRow(`SELECT 1 FROM bots WHERE id=? AND deleted=0`, botID).Scan(&one)
+		var kind string
+		err := tx.QueryRow(`SELECT kind FROM bots WHERE id=? AND deleted=0`, botID).Scan(&kind)
 		if err == sql.ErrNoRows {
 			return ErrNotFound
 		}
 		if err != nil {
 			return err
+		}
+		if kind == Worker {
+			// The built-in Worker only runs tasks other bots delegate to it. It
+			// has no memory and no chat alias of its own, so it is not a room
+			// member and cannot be asked to speak in one.
+			return ErrInvalid
 		}
 	}
 	if _, err := tx.Exec(`DELETE FROM channel_members WHERE channel_id=?`, channelID); err != nil {
@@ -714,13 +720,42 @@ func (s *Store) ActiveRoundForTopic(topicID string) (bool, error) {
 	return n > 0, err
 }
 
-// FailStaleRounds settles rounds left in flight by a process that stopped, and
-// leaves a note in each affected room. A round is not resumed because its
-// answers may already have been delivered to some members: finishing it could
-// ask them twice, and dropping it silently would leave the owner's message
-// unanswered with no explanation.
+// FailStaleRounds settles every round left in flight by a process that
+// stopped, and leaves a note in each affected room. A round is not resumed
+// because its answers may already have been delivered to some members:
+// finishing it could ask them twice, and dropping it silently would leave the
+// owner's message unanswered with no explanation.
 func (s *Store) FailStaleRounds() error {
-	rows, err := s.db.Query(`SELECT ` + channelRoundColumns + ` FROM channel_rounds WHERE state IN('queued','running')`)
+	return s.failRounds(`SELECT `+channelRoundColumns+` FROM channel_rounds WHERE state IN('queued','running')`,
+		"This round was interrupted by a restart before every member had answered.")
+}
+
+// FailStaleRoundsOlderThan settles running rounds that have shown no sign of
+// life for longer than [d], and leaves a note in each affected room.
+//
+// It is the periodic sweep for a round whose worker is gone while the process
+// keeps running: nothing else would settle it, so the topic would report
+// "still answering" forever and every client would poll it indefinitely.
+//
+// Only running rounds are swept. A round's updated_at is stamped on its claim
+// and on every member advance, so silence past [d] means no worker is
+// advancing it; a queued round is simply waiting its turn behind the topic's
+// current round, which can legitimately take a long time, and drain claims it
+// as soon as the topic frees up.
+//
+// [d] must therefore be wider than a single member's deadline, or a slow but
+// healthy answer would be cut off mid-flight.
+func (s *Store) FailStaleRoundsOlderThan(d time.Duration) error {
+	if d <= 0 {
+		return ErrInvalid
+	}
+	cutoff := time.Now().UTC().Add(-d).Format(time.RFC3339)
+	return s.failRounds(`SELECT `+channelRoundColumns+` FROM channel_rounds WHERE state='running' AND updated_at<?`,
+		"This round stopped answering before every member had replied.", cutoff)
+}
+
+func (s *Store) failRounds(query, note string, args ...any) error {
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return err
 	}
@@ -745,7 +780,7 @@ func (s *Store) FailStaleRounds() error {
 		}
 		_, err := s.AppendChannelMessage(ChannelMessage{
 			TopicID: r.TopicID, AuthorKind: channelAuthorNote, AuthorName: "Sun",
-			Content: "This round was interrupted by a restart before every member had answered.",
+			Content: note,
 			RoundID: r.ID,
 		})
 		if err != nil {

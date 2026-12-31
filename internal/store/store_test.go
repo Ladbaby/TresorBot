@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"tresorbot/internal/contracts"
@@ -798,5 +799,150 @@ func TestMatchBotAliasPrefersExactAndReportsAmbiguity(t *testing.T) {
 	}
 	if _, count = MatchBotAlias([]Bot{{ID: "1", Alias: "bot/x"}, {ID: "2", Alias: "x"}}, ""); count != 0 {
 		t.Fatalf("empty request matched %d bots", count)
+	}
+}
+
+// openChannelTest opens a store with the channel-side tables and one channel
+// holding two ordinary bots.
+func openChannelTest(t *testing.T) (channelFixture, *Store) {
+	t.Helper()
+	s := openTest(t)
+	must(t, s.InitChannelSchema())
+	reader, err := s.CreateBot(Bot{Alias: "bot/reader", Name: "Reader", Adapter: "pi", Enabled: true})
+	must(t, err)
+	writer, err := s.CreateBot(Bot{Alias: "bot/writer", Name: "Writer", Adapter: "pi", Enabled: true})
+	must(t, err)
+	channel, err := s.CreateChannel("Room", "", []string{reader.ID, writer.ID})
+	must(t, err)
+	return channelFixture{channel: channel, reader: reader, writer: writer}, s
+}
+
+type channelFixture struct {
+	channel Channel
+	reader  Bot
+	writer  Bot
+}
+
+// backdateRound pretends a round has shown no sign of life since when, which is
+// exactly what a liveness sweep sees: updated_at is stamped on a claim and on
+// every member advance, so silence is what distinguishes a dead round.
+func (s *Store) backdateRound(id, when string) error {
+	_, err := s.db.Exec(`UPDATE channel_rounds SET created_at=?,updated_at=? WHERE id=?`, when, when, id)
+	return err
+}
+
+func TestChannelRostersRefuseTheBuiltInWorker(t *testing.T) {
+	fixture, s := openChannelTest(t)
+	workerID, err := s.EnsureWorker()
+	must(t, err)
+
+	// The Worker exists to run tasks other bots delegate to it. It has no
+	// memory and no routable alias of its own, so it cannot be asked to speak
+	// in a room and must not be accepted onto a roster.
+	if _, err = s.CreateChannel("With worker", "", []string{fixture.reader.ID, workerID}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("CreateChannel accepted the Worker: %v", err)
+	}
+	if _, err = s.SetChannelMembers(fixture.channel.ID, []string{workerID}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("SetChannelMembers accepted the Worker: %v", err)
+	}
+	// The rejection is atomic: a roster that names the Worker stays as it was.
+	kept, err := s.GetChannel(fixture.channel.ID)
+	must(t, err)
+	if len(kept.MemberIDs) != 2 {
+		t.Fatalf("rejected roster edit changed the members: %v", kept.MemberIDs)
+	}
+	// Ordinary bots still work, so the failure is about the Worker and not
+	// about the roster path in general.
+	if _, err = s.SetChannelMembers(fixture.channel.ID, []string{fixture.reader.ID, fixture.writer.ID}); err != nil {
+		t.Fatalf("ordinary roster rejected: %v", err)
+	}
+}
+
+func TestStaleRoundSweepsOnlyQuietRunningRounds(t *testing.T) {
+	fixture, s := openChannelTest(t)
+	topic, err := s.CreateTopic(fixture.channel.ID, "General")
+	must(t, err)
+
+	// One round has been claimed and never advanced: the worker that took it is
+	// gone, and nothing else would settle it.
+	wedged, err := s.EnqueueRound(topic.ID)
+	must(t, err)
+	_, err = s.ClaimRound(wedged.ID)
+	must(t, err)
+	must(t, s.backdateRound(wedged.ID, "2020-01-01T00:00:00Z"))
+
+	// A round behind it is only queued — it waits its turn behind the topic's
+	// running round, which can legitimately take a long time. Even an old one
+	// must not be swept: it is nobody's job to claim it yet.
+	queued, err := s.EnqueueRound(topic.ID)
+	must(t, err)
+	must(t, s.backdateRound(queued.ID, "2020-01-01T00:00:00Z"))
+
+	// A freshly claimed round on another topic is mid-answer, with a slow
+	// member still working. Silence is normal here, so the sweep must leave it.
+	elsewhere, err := s.CreateTopic(fixture.channel.ID, "Other")
+	must(t, err)
+	live, err := s.EnqueueRound(elsewhere.ID)
+	must(t, err)
+	_, err = s.ClaimRound(live.ID)
+	must(t, err)
+
+	must(t, s.FailStaleRoundsOlderThan(40*time.Minute))
+
+	rounds, err := s.ListRounds(topic.ID)
+	must(t, err)
+	if len(rounds) != 2 {
+		t.Fatalf("expected both rounds, got %d", len(rounds))
+	}
+	if rounds[0].ID != wedged.ID || rounds[0].State != "failed" {
+		t.Fatalf("quiet running round not settled: %+v", rounds[0])
+	}
+	if rounds[1].ID != queued.ID || rounds[1].State != "queued" {
+		t.Fatalf("queued round was swept: %+v", rounds[1])
+	}
+	liveRounds, err := s.ListRounds(elsewhere.ID)
+	must(t, err)
+	if len(liveRounds) != 1 || liveRounds[0].State != "running" {
+		t.Fatalf("a live round was cut off: %+v", liveRounds)
+	}
+
+	// The room is told, so the owner is not left waiting on an answer that is
+	// not coming, and the topic stays active only because of the round that
+	// really is still owed an answer.
+	messages, err := s.ListChannelMessages(topic.ID, 0, 100)
+	must(t, err)
+	if len(messages) != 1 || messages[0].AuthorKind != "note" || messages[0].RoundID != wedged.ID {
+		t.Fatalf("no note for the settled round: %+v", messages)
+	}
+	active, err := s.ActiveRoundForTopic(topic.ID)
+	must(t, err)
+	if !active {
+		t.Fatal("the still-queued round should keep the topic active")
+	}
+
+	// Settling the wedge frees the topic, so the round behind it can be claimed
+	// — that is the whole recovery.
+	next, err := s.NextQueuedRound()
+	must(t, err)
+	if next.ID != queued.ID {
+		t.Fatalf("the round behind the wedge was not freed: got %s, want %s", next.ID, queued.ID)
+	}
+
+	// A second sweep finds nothing new: settled rounds are not re-noted.
+	must(t, s.FailStaleRoundsOlderThan(40*time.Minute))
+	messages, err = s.ListChannelMessages(topic.ID, 0, 100)
+	must(t, err)
+	if len(messages) != 1 {
+		t.Fatalf("settled round noted twice: %+v", messages)
+	}
+}
+
+func TestFailStaleRoundsRejectsANonPositiveWindow(t *testing.T) {
+	_, s := openChannelTest(t)
+	if err := s.FailStaleRoundsOlderThan(0); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("zero window accepted: %v", err)
+	}
+	if err := s.FailStaleRoundsOlderThan(-1); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("negative window accepted: %v", err)
 	}
 }

@@ -127,16 +127,36 @@ func (s *Service) Wake() {
 	}
 }
 
+// roundLivenessWindow is how long a round may go without any sign of progress
+// before the watchdog settles it. It is deliberately wider than
+// maxRoundDuration: a live round stamps updated_at only when it claims or
+// advances a member, so one slow member can leave it untouched for the whole
+// per-member deadline, and a tighter window would kill rounds that are fine.
+const roundLivenessWindow = 40 * time.Minute
+
+// watchdogInterval is how often the liveness sweep runs.
+const watchdogInterval = 30 * time.Second
+
 func (s *Service) run() {
 	defer close(s.done)
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
+	// The sweep runs on its own clock: a round wedged by a process that died
+	// would otherwise keep its topic reporting "still answering" until the next
+	// restart, and every client would spin forever.
+	watch := time.NewTicker(watchdogInterval)
+	defer watch.Stop()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-s.chWake:
 		case <-tick.C:
+		case <-watch.C:
+			if err := s.store.FailStaleRoundsOlderThan(roundLivenessWindow); err != nil {
+				s.logf("channels: stale round sweep failed: %v", err)
+			}
+			continue
 		}
 		s.drain()
 	}
@@ -146,6 +166,12 @@ func (s *Service) run() {
 // the next round for a topic must not overtake the previous one, and a member's
 // answer in a later round has to see the earlier round's answers.
 func (s *Service) drain() {
+	// A round can be lost between the read and the claim — another worker took
+	// it, or it settled — so a few retries are expected. A persistent claim
+	// failure is not: spinning here would keep this goroutine away from the
+	// ticker forever, and no round would ever be claimed again.
+	const maxClaimLosses = 5
+	claimLosses := 0
 	for {
 		if s.ctx.Err() != nil {
 			return
@@ -159,19 +185,24 @@ func (s *Service) drain() {
 		}
 		claimed, err := s.store.ClaimRound(round.ID)
 		if err != nil {
+			claimLosses++
+			if claimLosses >= maxClaimLosses {
+				s.logf("channels: gave up claiming rounds after %d losses: %v", claimLosses, err)
+				return
+			}
 			// Someone else took it, or it settled: try the next one.
 			continue
 		}
+		claimLosses = 0
 		// Each round runs in its own goroutine so a slow answer in one topic
 		// does not hold up the others. Within a topic only one round is ever
 		// claimable at a time (NextQueuedRound skips a topic with a running
 		// round), which is what keeps the answers in order.
-		if s.wg.Add(1); true {
-			go func() {
-				defer s.wg.Done()
-				s.runRound(claimed)
-			}()
-		}
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			s.runRound(claimed)
+		}()
 	}
 }
 
@@ -214,6 +245,10 @@ func (s *Service) runRound(round store.ChannelRound) {
 	}
 	for i := round.MemberIndex; i < len(members); i++ {
 		if s.ctx.Err() != nil {
+			// Shutting down mid-round. Leaving the row running would make every
+			// client of this topic report "still answering" until the next start,
+			// so settle it here and tell the room what happened.
+			s.abandonRound(round, topic, "This round was interrupted before every member had answered.")
 			return
 		}
 		if len(targets) > 0 && !targets[members[i]] {
@@ -228,6 +263,14 @@ func (s *Service) runRound(round store.ChannelRound) {
 			_ = s.store.SetRoundMemberIndex(round.ID, i+1)
 			continue
 		}
+		if bot.IsWorker() {
+			// The built-in Worker only runs tasks other bots delegate to it; it is
+			// not a room member and has no way to answer a chat turn. A roster that
+			// still names one must not spend a member's whole deadline waiting for
+			// an answer that will never come.
+			_ = s.store.SetRoundMemberIndex(round.ID, i+1)
+			continue
+		}
 		s.answer(round, channel, topic, bot, names)
 		if err := s.store.SetRoundMemberIndex(round.ID, i+1); err != nil {
 			s.logf("channels: could not advance round %s: %v", round.ID, err)
@@ -238,20 +281,37 @@ func (s *Service) runRound(round store.ChannelRound) {
 	}
 }
 
+// abandonRound settles a round this process will not finish and leaves a note
+// in the room, so nobody is left waiting on an answer that is not coming.
+func (s *Service) abandonRound(round store.ChannelRound, topic store.ChannelTopic, note string) {
+	if err := s.store.FinishRound(round.ID, "failed"); err != nil && !errors.Is(err, store.ErrNotFound) {
+		s.logf("channels: could not settle round %s: %v", round.ID, err)
+	}
+	if _, err := s.store.AppendChannelMessage(store.ChannelMessage{
+		TopicID: topic.ID, AuthorKind: "note", AuthorName: "Sun",
+		Content: note, RoundID: round.ID,
+	}); err != nil {
+		s.logf("channels: could not note the interrupted round in %s: %v", topic.ID, err)
+	}
+}
+
 // answer asks one bot and records what it said.
 func (s *Service) answer(round store.ChannelRound, channel store.Channel, topic store.ChannelTopic, bot store.Bot, names map[string]string) {
 	history, err := s.history(topic.ID)
 	if err != nil {
 		s.logf("channels: could not read topic %s: %v", topic.ID, err)
+		s.recordReply(topic.ID, round.ID, bot, "", "this bot's turn could not be prepared: "+err.Error())
 		return
 	}
 	messages := buildTranscript(bot, channel, topic, names, history)
 	chat, err := json.Marshal(chatinput.Input{Model: bot.Alias, Messages: messages})
 	if err != nil {
+		s.recordReply(topic.ID, round.ID, bot, "", "this bot's turn could not be prepared: "+err.Error())
 		return
 	}
 	body, err := json.Marshal(map[string]json.RawMessage{"chat": chat})
 	if err != nil {
+		s.recordReply(topic.ID, round.ID, bot, "", "this bot's turn could not be prepared: "+err.Error())
 		return
 	}
 	// AdmitTask, not AdmitConversationTask: a topic is a shared room, not one
